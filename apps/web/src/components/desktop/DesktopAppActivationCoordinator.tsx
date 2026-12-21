@@ -21,14 +21,18 @@ import { useOpenLocalWorkspace } from "../../hooks/useOpenLocalWorkspace";
 import { getClientSettings } from "../../hooks/useSettings";
 import { readSidebarProjectGroups } from "../../hooks/useSidebarProjectGroups";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { useAllEnvironmentShellsBootstrapped } from "../../state/entities";
 import { readPrimaryEnvironmentId } from "../../state/environments";
 import { environmentPresentations } from "../../state/presentation";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
-import { environmentShell, expectsPrimaryEnvironment } from "../../state/shell";
+import {
+  allEnvironmentShellsBootstrappedAtom,
+  environmentShell,
+  expectsPrimaryEnvironment,
+} from "../../state/shell";
 import { waitForAtomValue } from "../../state/waitForAtomValue";
 
 const LOCAL_TARGET_WAIT_TIMEOUT_MS = 10_000;
+const CATALOG_READY_WAIT_TIMEOUT_MS = 10_000;
 
 const localWorkspaceActivationReadyAtom = Atom.make((get) => {
   const localEnvironmentId = get(localEnvironmentIdAtom);
@@ -42,29 +46,32 @@ const localWorkspaceActivationReadyAtom = Atom.make((get) => {
 
 async function waitForLocalTargetWithAbort(signal?: AbortSignal): Promise<void> {
   if (!expectsPrimaryEnvironment() || signal?.aborted) return;
-  if (appAtomRegistry.get(localWorkspaceActivationReadyAtom)) return;
-  await new Promise<void>((resolve) => {
-    const onAbort = () => resolve();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    void waitForAtomValue({
-      registry: appAtomRegistry,
-      atom: localWorkspaceActivationReadyAtom,
-      predicate: (isReady) => isReady,
-      timeoutMs: LOCAL_TARGET_WAIT_TIMEOUT_MS,
-    }).finally(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    });
+  await waitForAtomValue({
+    registry: appAtomRegistry,
+    atom: localWorkspaceActivationReadyAtom,
+    predicate: (isReady) => isReady,
+    timeoutMs: LOCAL_TARGET_WAIT_TIMEOUT_MS,
+    signal,
+  });
+}
+
+async function waitForCatalogReadyWithAbort(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  await waitForAtomValue({
+    registry: appAtomRegistry,
+    atom: allEnvironmentShellsBootstrappedAtom,
+    predicate: (isReady) => isReady,
+    timeoutMs: CATALOG_READY_WAIT_TIMEOUT_MS,
+    signal,
   });
 }
 
 export function DesktopAppActivationCoordinator() {
   const m = useMessages();
   const openLocalWorkspace = useOpenLocalWorkspace();
-  const shellsBootstrapped = useAllEnvironmentShellsBootstrapped();
   const queueRef = useRef(Promise.resolve());
   const activation = window.desktopBridge?.appActivation;
-  const ready = activation !== undefined && shellsBootstrapped;
+  const ready = activation !== undefined;
 
   const listProjects = (options: {
     readonly includeArchived: boolean;
@@ -141,6 +148,7 @@ export function DesktopAppActivationCoordinator() {
           ...openLocalWorkspace.dependencies,
           listProjects,
           waitForLocalTarget: waitForLocalTargetWithAbort,
+          waitForCatalogReady: waitForCatalogReadyWithAbort,
         },
         signal,
       ),

@@ -344,13 +344,25 @@ export function createNewThreadHandler(router: AnyRouter) {
         const isDraftAlreadyOpen =
           currentRouteTarget?.kind === "draft" &&
           currentRouteTarget.draftId === emptyStoredDraftThread.draftId;
+        // For an already-open empty draft entering Auto balance, keep its physical project until
+        // native Auto routing resolves so destination workspace defaults run when Auto moves it.
+        const targetProjectRef =
+          isDraftAlreadyOpen && options?.environmentSelection === "auto"
+            ? scopeProjectRef(
+                emptyStoredDraftThread.environmentId,
+                emptyStoredDraftThread.projectId,
+              )
+            : projectRef;
+        const isChangingProject =
+          emptyStoredDraftThread.environmentId !== targetProjectRef.environmentId ||
+          emptyStoredDraftThread.projectId !== targetProjectRef.projectId;
         const hasExplicitWorkspaceOption =
           hasBranchOption || hasWorktreePathOption || hasEnvModeOption || hasStartFromOriginOption;
         let workspaceContext: NewThreadWorkspaceOptions | null = null;
         let applyProjectFile: ((draftId: DraftId) => void) | null = null;
         if (hasExplicitWorkspaceOption) {
           workspaceContext = pickExplicitWorkspaceOptions(options);
-        } else if (!isDraftAlreadyOpen) {
+        } else if (!isDraftAlreadyOpen || isChangingProject) {
           const defaultEnvMode = resolveDefaultEnvMode();
           applyProjectFile = defaultEnvMode.applyProjectFile;
           workspaceContext = {
@@ -388,7 +400,7 @@ export function createNewThreadHandler(router: AnyRouter) {
         // Remapping physical projects clears workspace context; preserve the branch and worktree.
         setLogicalProjectDraftThreadId(
           logicalProjectKey,
-          projectRef,
+          targetProjectRef,
           emptyStoredDraftThread.draftId,
           {
             threadId: emptyStoredDraftThread.threadId,
@@ -432,30 +444,55 @@ export function createNewThreadHandler(router: AnyRouter) {
       latestActiveDraftThread.promotedTo == null &&
       !hasContent(currentRouteTarget.draftId)
     ) {
+      const targetProjectRef =
+        options?.environmentSelection === "auto"
+          ? scopeProjectRef(
+              latestActiveDraftThread.environmentId,
+              latestActiveDraftThread.projectId,
+            )
+          : projectRef;
+      const isChangingProject =
+        latestActiveDraftThread.environmentId !== targetProjectRef.environmentId ||
+        latestActiveDraftThread.projectId !== targetProjectRef.projectId;
+      const hasExplicitWorkspaceOption =
+        hasBranchOption || hasWorktreePathOption || hasEnvModeOption || hasStartFromOriginOption;
+      let workspaceContext: NewThreadWorkspaceOptions = pickExplicitWorkspaceOptions(options);
+      let applyProjectFile: ((draftId: DraftId) => void) | null = null;
+      if (!hasExplicitWorkspaceOption && isChangingProject) {
+        const defaultEnvMode = resolveDefaultEnvMode();
+        applyProjectFile = defaultEnvMode.applyProjectFile;
+        workspaceContext = {
+          branch: null,
+          worktreePath: null,
+          envMode: defaultEnvMode.envMode,
+          startFromOrigin: startFromOriginFor(defaultEnvMode.envMode),
+          workspaceExplicit: false,
+        };
+      }
       const autoResetWorkspace = autoResetWorkspaceFor(latestActiveDraftThread);
-      if (
-        hasBranchOption ||
-        hasWorktreePathOption ||
-        hasEnvModeOption ||
-        hasStartFromOriginOption ||
-        hasExplicitEnvironmentOption
-      ) {
+      if (hasExplicitWorkspaceOption || isChangingProject || hasExplicitEnvironmentOption) {
         setDraftThreadContext(currentRouteTarget.draftId, {
-          ...pickExplicitWorkspaceOptions(options),
+          ...workspaceContext,
           ...autoResetWorkspace,
           ...explicitEnvironmentOptions,
         });
       }
-      setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, currentRouteTarget.draftId, {
-        threadId: latestActiveDraftThread.threadId,
-        createdAt: latestActiveDraftThread.createdAt,
-        runtimeMode: latestActiveDraftThread.runtimeMode,
-        interactionMode: latestActiveDraftThread.interactionMode,
-        ...pickExplicitWorkspaceOptions(options),
-        ...autoResetWorkspace,
-        ...explicitEnvironmentOptions,
-      });
+      setLogicalProjectDraftThreadId(
+        logicalProjectKey,
+        targetProjectRef,
+        currentRouteTarget.draftId,
+        {
+          threadId: latestActiveDraftThread.threadId,
+          createdAt: latestActiveDraftThread.createdAt,
+          runtimeMode: latestActiveDraftThread.runtimeMode,
+          interactionMode: latestActiveDraftThread.interactionMode,
+          ...workspaceContext,
+          ...autoResetWorkspace,
+          ...explicitEnvironmentOptions,
+        },
+      );
       seedPrompt(currentRouteTarget.draftId);
+      applyProjectFile?.(currentRouteTarget.draftId);
       return Promise.resolve({
         draftId: currentRouteTarget.draftId,
         threadId: latestActiveDraftThread.threadId,

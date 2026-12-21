@@ -10,11 +10,51 @@ import {
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import {
   deriveLogicalProjectKeyFromSettings,
+  isPickableProjectMember,
+  selectGroupDefaultProject,
   selectProjectGroupingSettings,
+  type ProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { useProjects } from "../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { useClientSettings } from "./useSettings";
+
+/** Pick each environment's default checkout (preferring active repository roots over nested or archived projects). */
+export function selectLogicalProjectEnvironmentProjects(
+  activeProject: EnvironmentProject,
+  allProjects: ReadonlyArray<EnvironmentProject>,
+  projectGroupingSettings: ProjectGroupingSettings,
+): Array<readonly [EnvironmentId, ProjectId]> {
+  const logicalKey = deriveLogicalProjectKeyFromSettings(activeProject, projectGroupingSettings);
+  const matchingByEnvironment = new Map<EnvironmentId, EnvironmentProject[]>();
+  for (const project of allProjects) {
+    if (deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings) !== logicalKey) {
+      continue;
+    }
+    const list = matchingByEnvironment.get(project.environmentId);
+    if (list) list.push(project);
+    else matchingByEnvironment.set(project.environmentId, [project]);
+  }
+  const hasAnyActiveProject = [...matchingByEnvironment.values()].some((projects) =>
+    projects.some(isPickableProjectMember),
+  );
+  const selected: Array<readonly [EnvironmentId, ProjectId]> = [];
+  for (const [environmentId, envProjects] of matchingByEnvironment) {
+    const active = envProjects.filter(isPickableProjectMember);
+    if (
+      hasAnyActiveProject &&
+      active.length === 0 &&
+      environmentId !== activeProject.environmentId
+    ) {
+      continue;
+    }
+    const chosen = selectGroupDefaultProject(active.length > 0 ? active : envProjects);
+    if (chosen) {
+      selected.push([environmentId, chosen.id]);
+    }
+  }
+  return selected;
+}
 
 export function useLogicalProjectEnvironments(
   activeProject: EnvironmentProject | null,
@@ -59,13 +99,12 @@ export function useLogicalProjectEnvironments(
       pushEnvironment(environment.environmentId, scratchProject?.id ?? null);
     }
   } else {
-    const logicalKey = deriveLogicalProjectKeyFromSettings(activeProject, projectGroupingSettings);
-    const seen = new Set<string>();
-    for (const p of allProjects) {
-      if (seen.has(p.environmentId)) continue;
-      if (deriveLogicalProjectKeyFromSettings(p, projectGroupingSettings) !== logicalKey) continue;
-      seen.add(p.environmentId);
-      pushEnvironment(p.environmentId, p.id);
+    for (const [environmentId, projectId] of selectLogicalProjectEnvironmentProjects(
+      activeProject,
+      allProjects,
+      projectGroupingSettings,
+    )) {
+      pushEnvironment(environmentId, projectId);
     }
   }
   envs.sort((a, b) => {

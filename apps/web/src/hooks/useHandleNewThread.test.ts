@@ -48,6 +48,11 @@ const testState = vi.hoisted(() => {
       openDraftRoute === null
         ? { ...draftSession, promotedTo: null, startFromOrigin: false }
         : {
+            environmentId: draftSession.environmentId,
+            projectId: draftSession.projectId,
+            envMode: draftSession.envMode,
+            worktreePath: draftSession.worktreePath,
+            branch: draftSession.branch,
             logicalProjectKey: "remote-project",
             promotedTo: null,
             threadId: "thread-open",
@@ -410,6 +415,70 @@ describe("useNewThreadHandler", () => {
         loadBalancedEnvironmentId: null,
         worktreePath: null,
         branch: "main",
+      }),
+    );
+
+    // Already-open empty draft on another environment keeps its physical project until Auto resolves.
+    testState.reset({
+      draftId: "draft-open-existing",
+      environmentId: "environment-primary",
+      projectId: "project-local",
+      promotedTo: null,
+      threadId: "thread-open-existing",
+      envMode: "worktree",
+      worktreePath: "/local/worktrees/feature-b",
+      branch: "feature-b",
+    } as never);
+    testState.openEmptyDraft("draft-open-existing");
+
+    await useNewThreadHandler()(
+      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      { environmentSelection: "auto", loadBalancedEnvironmentId: null },
+    );
+
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+      "remote-project",
+      { environmentId: "environment-primary", projectId: "project-local" },
+      "draft-open-existing",
+      expect.objectContaining({
+        environmentSelection: "auto",
+        loadBalancedEnvironmentId: null,
+        worktreePath: null,
+        branch: null,
+      }),
+    );
+
+    // Manual switch on an already-open empty draft moves to the destination and resolves its defaults.
+    testState.reset(
+      {
+        draftId: "draft-open-manual",
+        environmentId: "environment-primary",
+        projectId: "project-local",
+        promotedTo: null,
+        threadId: "thread-open-manual",
+        envMode: "worktree",
+        worktreePath: null,
+        branch: "main",
+      } as never,
+      { envMode: "local", startFromOrigin: false },
+    );
+    testState.openEmptyDraft("draft-open-manual");
+
+    await useNewThreadHandler()(
+      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      { environmentSelection: "manual", loadBalancedEnvironmentId: null },
+    );
+
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+      "remote-project",
+      { environmentId: "environment-ssh", projectId: "project-remote" },
+      "draft-open-manual",
+      expect.objectContaining({
+        environmentSelection: "manual",
+        loadBalancedEnvironmentId: null,
+        envMode: "local",
+        branch: null,
+        worktreePath: null,
       }),
     );
   });

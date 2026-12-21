@@ -12,6 +12,7 @@ import {
   orderGroupMembersByDefaultCheckout,
   type DesktopAppActivationDependencies,
 } from "./desktopAppActivation";
+import { selectLogicalProjectEnvironmentProjects } from "./hooks/useLogicalProjectEnvironments";
 
 const environmentId = EnvironmentId.make("primary");
 const remoteEnvA = EnvironmentId.make("remote-a");
@@ -371,5 +372,137 @@ describe("desktop app activation", () => {
     );
 
     expect(ordered.map((member) => member.id)).toEqual([otherEnvRootId, rootId, nestedId]);
+  });
+
+  it("isolates local workspace readiness from catalog readiness and respects catalog abort", async () => {
+    const waitForCatalogReady = vi.fn(async () => undefined);
+    const localResponse = await handleDesktopAppActivationRequest(
+      request,
+      dependencies({ waitForCatalogReady }),
+    );
+    expect(localResponse).toMatchObject({ ok: true, projectId: existingProjectId });
+    expect(waitForCatalogReady).not.toHaveBeenCalled();
+
+    const controller = new AbortController();
+    const listProjects = vi.fn(() => ({ loadBalancingEnabled: true, projects: [] }));
+    const abortedCatalogResponse = await handleDesktopAppActivationRequest(
+      { version: 1, requestId: "req-catalog-abort", type: "list-projects" },
+      dependencies({
+        listProjects,
+        waitForCatalogReady: async () => {
+          controller.abort();
+        },
+      }),
+      controller.signal,
+    );
+    expect(abortedCatalogResponse).toMatchObject({ ok: false, code: "renderer-unavailable" });
+    expect(listProjects).not.toHaveBeenCalled();
+  });
+
+  it("returns fixed failure messages without leaking raw exception text", async () => {
+    const listFailure = await handleDesktopAppActivationRequest(
+      { version: 1, requestId: "req-list-err", type: "list-projects" },
+      dependencies({
+        listProjects: () => {
+          throw new Error("SECRET_INTERNAL_STACK");
+        },
+      }),
+    );
+    expect(listFailure).toEqual({
+      version: 1,
+      requestId: "req-list-err",
+      ok: false,
+      code: "internal-error",
+      message: "T3 Code could not list projects.",
+    });
+
+    const openFailure = await handleDesktopAppActivationRequest(
+      {
+        version: 1,
+        requestId: "req-open-err",
+        type: "open-project",
+        projectKey: singleRemoteGroup.projectKey,
+      },
+      dependencies({
+        openThread: async () => {
+          throw new Error("SECRET_OPEN_ERR");
+        },
+      }),
+    );
+    expect(openFailure).toEqual({
+      version: 1,
+      requestId: "req-open-err",
+      ok: false,
+      code: "thread-open-failed",
+      message: "T3 Code could not open a new thread for the project.",
+    });
+  });
+
+  it("selects active repository-root checkouts per environment for native Auto routing", () => {
+    const repoIdentity = {
+      canonicalKey: "gitlab.com/durfy/apps/durpdeploy",
+      locator: {
+        source: "git-remote" as const,
+        remoteName: "origin",
+        remoteUrl: "https://gitlab.com/durfy/apps/durpdeploy.git",
+      },
+      provider: SourceControlProviderKind.make("gitlab"),
+      owner: "durfy/apps",
+      name: "durpdeploy",
+      displayName: "durpdeploy",
+    };
+    const makeEnvProject = (input: {
+      id: ProjectId;
+      environmentId: EnvironmentId;
+      workspaceRoot: string;
+      rootPath: string;
+      archivedAt?: string | null;
+    }) => ({
+      id: input.id,
+      environmentId: input.environmentId,
+      title: "durpdeploy",
+      workspaceRoot: input.workspaceRoot,
+      repositoryIdentity: { ...repoIdentity, rootPath: input.rootPath },
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: input.archivedAt ?? null,
+    });
+
+    const archivedRootA = makeEnvProject({
+      id: ProjectId.make("a-archived-root"),
+      environmentId: remoteEnvA,
+      workspaceRoot: "/srv-a/old",
+      rootPath: "/srv-a/old",
+      archivedAt: "2026-01-02T00:00:00.000Z",
+    });
+    const nestedActiveA = makeEnvProject({
+      id: ProjectId.make("a-nested"),
+      environmentId: remoteEnvA,
+      workspaceRoot: "/srv-a/durpdeploy/apps/api",
+      rootPath: "/srv-a/durpdeploy",
+    });
+    const rootActiveA = makeEnvProject({
+      id: ProjectId.make("a-root"),
+      environmentId: remoteEnvA,
+      workspaceRoot: "/srv-a/durpdeploy",
+      rootPath: "/srv-a/durpdeploy",
+    });
+    const archivedOnlyB = makeEnvProject({
+      id: ProjectId.make("b-archived"),
+      environmentId: remoteEnvB,
+      workspaceRoot: "/srv-b/durpdeploy",
+      rootPath: "/srv-b/durpdeploy",
+      archivedAt: "2026-01-02T00:00:00.000Z",
+    });
+
+    const selected = selectLogicalProjectEnvironmentProjects(
+      rootActiveA,
+      [archivedRootA, nestedActiveA, rootActiveA, archivedOnlyB],
+      { sidebarProjectGroupingMode: "repository", sidebarProjectGroupingOverrides: {} },
+    );
+
+    expect(selected).toEqual([[remoteEnvA, rootActiveA.id]]);
   });
 });

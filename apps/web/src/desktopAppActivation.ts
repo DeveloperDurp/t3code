@@ -64,6 +64,7 @@ export interface DesktopAppActivationDependencies extends DesktopAppOpenWorkspac
     readonly includeArchived: boolean;
   }) => DesktopAppActivationProjectCatalog;
   readonly waitForLocalTarget?: (signal?: AbortSignal) => Promise<void>;
+  readonly waitForCatalogReady?: (signal?: AbortSignal) => Promise<void>;
 }
 
 function failure(
@@ -86,10 +87,6 @@ function desktopPlatformToEnvironmentOs(
   platform: DesktopAppActivationOpenWorkspaceRequest["platform"],
 ): ExecutionEnvironmentPlatformOs {
   return platform === "win32" ? "windows" : platform;
-}
-
-function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
 }
 
 /** Order each environment's checkouts with its repository root first so CLI opens match sidebar defaults. */
@@ -174,11 +171,11 @@ export async function handleOpenLocalWorkspaceRequest(
     try {
       projectId = await dependencies.createProject(target.environmentId, request.workspaceRoot);
       await dependencies.waitForProject({ environmentId: target.environmentId, projectId });
-    } catch (error) {
+    } catch {
       return failure(
         request.requestId,
         "project-create-failed",
-        errorMessage(error, "T3 Code could not add the project."),
+        "T3 Code could not add the project.",
       );
     }
   }
@@ -206,11 +203,11 @@ export async function handleOpenLocalWorkspaceRequest(
       threadId: opened.threadId,
       environmentId: target.environmentId,
     };
-  } catch (error) {
+  } catch {
     return failure(
       request.requestId,
       "thread-open-failed",
-      errorMessage(error, "T3 Code could not open a new thread for the project."),
+      "T3 Code could not open a new thread for the project.",
     );
   }
 }
@@ -351,11 +348,11 @@ async function handleOpenProjectRequest(
       projectKey: group.projectKey,
       ...(resolvedSelection === undefined ? {} : { environmentSelection: resolvedSelection }),
     };
-  } catch (error) {
+  } catch {
     return failure(
       request.requestId,
       "thread-open-failed",
-      errorMessage(error, "T3 Code could not open a new thread for the project."),
+      "T3 Code could not open a new thread for the project.",
     );
   }
 }
@@ -373,6 +370,13 @@ export async function handleDesktopAppActivationRequest(
       await dependencies.waitForLocalTarget(signal);
     }
     return handleOpenLocalWorkspaceRequest(request, dependencies, signal);
+  }
+
+  if (dependencies.waitForCatalogReady) {
+    await dependencies.waitForCatalogReady(signal);
+    if (signal?.aborted) {
+      return cancelledFailure(request.requestId);
+    }
   }
 
   if (request.type === "list-projects") {
@@ -395,12 +399,8 @@ export async function handleDesktopAppActivationRequest(
         loadBalancingEnabled: catalog.loadBalancingEnabled,
         projects: catalog.projects,
       };
-    } catch (error) {
-      return failure(
-        request.requestId,
-        "internal-error",
-        errorMessage(error, "T3 Code could not list projects."),
-      );
+    } catch {
+      return failure(request.requestId, "internal-error", "T3 Code could not list projects.");
     }
   }
 
