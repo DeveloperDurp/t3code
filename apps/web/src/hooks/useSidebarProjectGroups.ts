@@ -9,25 +9,19 @@ import {
   toSortableTimestamp,
 } from "@t3tools/client-runtime/state/thread-sort";
 import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@t3tools/contracts";
-import type { SidebarProjectSortOrder } from "@t3tools/contracts/settings";
+import type { ClientSettings, SidebarProjectSortOrder } from "@t3tools/contracts/settings";
 import { Atom } from "effect/reactivity";
 import { useMessages } from "gt-react";
 
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
-import type { MessageResolver } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
-import {
-  readPrimaryEnvironmentId,
-  useEnvironmentIdentities,
-  usePrimaryEnvironmentId,
-} from "../state/environments";
+import { useEnvironmentIdentities, usePrimaryEnvironmentId } from "../state/environments";
 import { readProjects, useProjects } from "../state/entities";
-import { environmentPresentations } from "../state/presentation";
 import { environmentProjects } from "../state/projects";
 import { environmentThreadShells } from "../state/threads";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
-import { getClientSettings, useClientSettings } from "./useSettings";
+import { useClientSettings } from "./useSettings";
 
 interface ProjectSortRankEntry {
   readonly physicalProjectKey: string;
@@ -172,40 +166,6 @@ export function sortLogicalProjectsByRanks<
     .map(({ project }) => project);
 }
 
-function buildOrderedSidebarProjectGroups(input: {
-  readonly projects: ReturnType<typeof readProjects>;
-  readonly projectOrder: readonly string[];
-  readonly sortOrder: SidebarProjectSortOrder;
-  readonly ranks: ProjectSortRanks;
-  readonly groupingSettings: ReturnType<typeof selectProjectGroupingSettings>;
-  readonly primaryEnvironmentId: EnvironmentId | null;
-  readonly resolveEnvironmentLabel: (environmentId: EnvironmentId) => string | null;
-  readonly excludedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
-  readonly resolve: MessageResolver;
-}) {
-  const orderedProjects = orderItemsByPreferredIds({
-    items: input.projects,
-    preferredIds: input.projectOrder,
-    getId: getProjectOrderKey,
-    getPreferenceIds: (project) => [
-      getProjectOrderKey(project),
-      legacyProjectCwdPreferenceKey(project.workspaceRoot),
-    ],
-  });
-  const unsortedGroups = buildSidebarProjectSnapshots(
-    {
-      projects: input.sortOrder === "manual" ? orderedProjects : input.projects,
-      excludedEnvironmentIds: input.excludedEnvironmentIds,
-      groupScratchProjects: true,
-      settings: input.groupingSettings,
-      primaryEnvironmentId: input.primaryEnvironmentId,
-      resolveEnvironmentLabel: input.resolveEnvironmentLabel,
-    },
-    input.resolve,
-  );
-  return sortLogicalProjectsByRanks(unsortedGroups, input.ranks);
-}
-
 export function useSidebarProjectGroups(excludedEnvironmentIds?: ReadonlySet<EnvironmentId>) {
   const projects = useProjects();
   const projectOrder = useUiStateStore((store) => store.projectOrder);
@@ -215,43 +175,60 @@ export function useSidebarProjectGroups(excludedEnvironmentIds?: ReadonlySet<Env
   const environments = useEnvironmentIdentities();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const resolve = useMessages();
+  const orderedProjects = orderItemsByPreferredIds({
+    items: projects,
+    preferredIds: projectOrder,
+    getId: getProjectOrderKey,
+    getPreferenceIds: (project) => [
+      getProjectOrderKey(project),
+      legacyProjectCwdPreferenceKey(project.workspaceRoot),
+    ],
+  });
   const labels = new Map(
     environments.map((environment) => [environment.environmentId, environment.label] as const),
   );
-  return buildOrderedSidebarProjectGroups({
-    projects,
-    projectOrder,
-    sortOrder,
-    ranks,
-    groupingSettings,
-    primaryEnvironmentId,
-    resolveEnvironmentLabel: (environmentId) => labels.get(environmentId) ?? null,
-    excludedEnvironmentIds,
+  const unsortedGroups = buildSidebarProjectSnapshots(
+    {
+      projects: sortOrder === "manual" ? orderedProjects : projects,
+      excludedEnvironmentIds,
+      groupScratchProjects: true,
+      settings: groupingSettings,
+      primaryEnvironmentId,
+      resolveEnvironmentLabel: (environmentId) => labels.get(environmentId) ?? null,
+    },
     resolve,
-  });
+  );
+  return sortLogicalProjectsByRanks(unsortedGroups, ranks);
 }
 
-export function readSidebarProjectGroups(resolve: MessageResolver) {
+export function readSidebarProjectGroups(
+  settings: ClientSettings,
+  primaryEnvironmentId: EnvironmentId | null,
+  resolveEnvironmentLabel: (id: EnvironmentId) => string | null,
+) {
   const projects = readProjects();
-  const projectOrder = useUiStateStore.getState().projectOrder;
-  const clientSettings = getClientSettings();
-  const sortOrder = clientSettings.sidebarProjectSortOrder;
-  const ranks =
+  const sortOrder = settings.sidebarProjectSortOrder;
+  return sortLogicalProjectsByRanks(
+    buildSidebarProjectSnapshots({
+      projects:
+        sortOrder === "manual"
+          ? orderItemsByPreferredIds({
+              items: projects,
+              preferredIds: useUiStateStore.getState().projectOrder,
+              getId: getProjectOrderKey,
+              getPreferenceIds: (p) => [
+                getProjectOrderKey(p),
+                legacyProjectCwdPreferenceKey(p.workspaceRoot),
+              ],
+            })
+          : projects,
+      groupScratchProjects: true,
+      settings: selectProjectGroupingSettings(settings),
+      primaryEnvironmentId,
+      resolveEnvironmentLabel,
+    }),
     sortOrder === "manual"
       ? []
-      : appAtomRegistry.get(projectSortRanksAtomFamily(`${sortOrder}:visible`));
-  const groupingSettings = selectProjectGroupingSettings(clientSettings);
-  const presentations = appAtomRegistry.get(environmentPresentations.presentationsAtom);
-  const primaryEnvironmentId = readPrimaryEnvironmentId();
-  return buildOrderedSidebarProjectGroups({
-    projects,
-    projectOrder,
-    sortOrder,
-    ranks,
-    groupingSettings,
-    primaryEnvironmentId,
-    resolveEnvironmentLabel: (environmentId) =>
-      presentations.get(environmentId)?.entry.target.label ?? null,
-    resolve,
-  });
+      : appAtomRegistry.get(projectSortRanksAtomFamily(`${sortOrder}:visible`)),
+  );
 }

@@ -65,11 +65,9 @@ export class DesktopAppActivationBroker {
           failure(
             request.requestId,
             "request-timeout",
-            request.type === "list-projects"
-              ? "The desktop app did not finish listing projects in time."
-              : "The desktop app did not finish opening the project in time.",
+            `The desktop app did not finish ${request.type === "list-projects" ? "listing projects" : "opening the project"} in time.`,
           ),
-          { notifyRendererCancelled: true },
+          true,
         );
       }, this.#requestTimeoutMs);
       this.#pending.set(request.requestId, {
@@ -80,9 +78,7 @@ export class DesktopAppActivationBroker {
       });
     });
 
-    if (request.type !== "list-projects") {
-      this.#activate();
-    }
+    if (request.type !== "list-projects") this.#activate();
     this.#flush();
     return response;
   }
@@ -100,9 +96,7 @@ export class DesktopAppActivationBroker {
           failure(
             pending.request.requestId,
             "renderer-unavailable",
-            pending.request.type === "list-projects"
-              ? "The T3 Code window closed before it listed projects."
-              : "The T3 Code window closed before it opened the project.",
+            `The T3 Code window closed before it ${pending.request.type === "list-projects" ? "listed projects" : "opened the project"}.`,
           ),
         );
       }
@@ -116,7 +110,7 @@ export class DesktopAppActivationBroker {
   cancel(requestId: string): void {
     this.#settle(
       failure(requestId, "renderer-unavailable", "The command closed before T3 Code was ready."),
-      { notifyRendererCancelled: true },
+      true,
     );
   }
 
@@ -148,20 +142,15 @@ export class DesktopAppActivationBroker {
     }
   }
 
-  #settle(
-    response: DesktopAppActivationResponse,
-    options?: { readonly notifyRendererCancelled?: boolean },
-  ): void {
+  #settle(response: DesktopAppActivationResponse, cancel = false): void {
     const pending = this.#pending.get(response.requestId);
     if (!pending) return;
     clearTimeout(pending.timeout);
     this.#pending.delete(response.requestId);
-    if (options?.notifyRendererCancelled && pending.dispatched) {
+    if (cancel && pending.dispatched) {
       try {
         this.#onCancel?.(response.requestId);
-      } catch {
-        // Ignore renderer notification failures while settling and advancing the queue.
-      }
+      } catch {}
     }
     pending.resolve(response);
     this.#flush();

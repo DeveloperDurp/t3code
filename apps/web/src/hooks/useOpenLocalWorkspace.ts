@@ -4,17 +4,10 @@ import {
   inferProjectTitleFromPath,
 } from "@t3tools/client-runtime/state/projects";
 import { useAtomValue } from "@effect/atom-react";
-import type {
-  DesktopAppActivationOpenWorkspaceRequest,
-  ScopedProjectRef,
-} from "@t3tools/contracts";
+import type { DesktopAppActivationRequest } from "@t3tools/contracts";
 import { useMessages, msg } from "gt-react";
 
-import {
-  handleOpenLocalWorkspaceRequest,
-  type DesktopAppActivationOpenThreadOptions,
-  type DesktopAppOpenWorkspaceDependencies,
-} from "../desktopAppActivation";
+import { handleDesktopAppActivationRequest } from "../desktopAppActivation";
 
 import { newProjectId } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -46,70 +39,74 @@ export function useOpenLocalWorkspace() {
   const shellHasSnapshot = useEnvironmentShellHasSnapshot(localEnvironmentId);
   const ready = localConnectedWithConfig && shellHasSnapshot;
 
-  const dependencies: DesktopAppOpenWorkspaceDependencies = {
-    getTarget: () => {
-      const currentLocalEnvironmentId = appAtomRegistry.get(localEnvironmentIdAtom);
-      if (currentLocalEnvironmentId === null) return null;
-      const localEnvironment = readEnvironment(currentLocalEnvironmentId);
-      if (
-        localEnvironment?.connection.phase !== "connected" ||
-        localEnvironment.serverConfig === null ||
-        !appAtomRegistry.get(environmentShell.hasSnapshotAtom(currentLocalEnvironmentId))
-      ) {
-        return null;
-      }
-      return {
-        environmentId: localEnvironment.environmentId,
-        platform: localEnvironment.serverConfig.environment.platform.os,
-      };
-    },
-    findProject: (environmentId, workspaceRoot) =>
-      findProjectByPath(
-        readProjects().filter((project) => project.environmentId === environmentId),
-        workspaceRoot,
-      ) ?? null,
-    createProject: async (environmentId, workspaceRoot) => {
-      const projectId = newProjectId();
-      const result = await createProject({
-        environmentId,
-        input: {
-          projectId,
-          title: inferProjectTitleFromPath(workspaceRoot),
+  const open = (
+    request: DesktopAppActivationRequest,
+    extra?: Partial<Parameters<typeof handleDesktopAppActivationRequest>[1]>,
+  ) =>
+    handleDesktopAppActivationRequest(request, {
+      getTarget: () => {
+        const currentId = appAtomRegistry.get(localEnvironmentIdAtom);
+        if (currentId === null) return null;
+        const localEnvironment = readEnvironment(currentId);
+        if (
+          localEnvironment?.connection.phase !== "connected" ||
+          localEnvironment.serverConfig === null ||
+          !appAtomRegistry.get(environmentShell.hasSnapshotAtom(currentId))
+        ) {
+          return null;
+        }
+        return {
+          environmentId: localEnvironment.environmentId,
+          platform: localEnvironment.serverConfig.environment.platform.os,
+        };
+      },
+      findProject: (environmentId, workspaceRoot) =>
+        findProjectByPath(
+          readProjects().filter((project) => project.environmentId === environmentId),
           workspaceRoot,
-          createWorkspaceRootIfMissing: false,
-          defaultModelSelection: null,
-        },
-      });
-      if (result._tag === "Failure") {
-        const error = squashAtomCommandFailure(result);
-        throw error instanceof Error
-          ? error
-          : new Error(m(msg("T3 Code could not add the project.")));
-      }
-      return projectId;
-    },
-    waitForProject: async (projectRef) => {
-      await waitForProject(projectRef);
-    },
-    openThread: (projectRef: ScopedProjectRef, options?: DesktopAppActivationOpenThreadOptions) => {
-      const project = readProjects().find(
-        (candidate) =>
-          candidate.environmentId === projectRef.environmentId &&
-          candidate.id === projectRef.projectId,
-      );
-      // Opening an archived project's folder again brings the project back.
-      if (project?.archivedAt != null) {
-        void updateProject({
-          environmentId: projectRef.environmentId,
-          input: { projectId: projectRef.projectId, archived: false },
-        }).then((result) => reportProjectFailure(m(msg("Failed to unarchive project")), result, m));
-      }
-      return openThread(projectRef, options);
-    },
-  };
+        ) ?? null,
+      createProject: async (environmentId, workspaceRoot) => {
+        const projectId = newProjectId();
+        const result = await createProject({
+          environmentId,
+          input: {
+            projectId,
+            title: inferProjectTitleFromPath(workspaceRoot),
+            workspaceRoot,
+            createWorkspaceRootIfMissing: false,
+            defaultModelSelection: null,
+          },
+        });
+        if (result._tag === "Failure") {
+          const error = squashAtomCommandFailure(result);
+          throw error instanceof Error
+            ? error
+            : new Error(m(msg("T3 Code could not add the project.")));
+        }
+        return projectId;
+      },
+      waitForProject: async (projectRef) => {
+        await waitForProject(projectRef);
+      },
+      openThread: (projectRef, options) => {
+        const project = readProjects().find(
+          (candidate) =>
+            candidate.environmentId === projectRef.environmentId &&
+            candidate.id === projectRef.projectId,
+        );
+        // Opening an archived project's folder again brings the project back.
+        if (project?.archivedAt != null) {
+          void updateProject({
+            environmentId: projectRef.environmentId,
+            input: { projectId: projectRef.projectId, archived: false },
+          }).then((result) =>
+            reportProjectFailure(m(msg("Failed to unarchive project")), result, m),
+          );
+        }
+        return openThread(projectRef, options);
+      },
+      ...extra,
+    });
 
-  const open = (request: DesktopAppActivationOpenWorkspaceRequest) =>
-    handleOpenLocalWorkspaceRequest(request, dependencies);
-
-  return { ready, open, dependencies };
+  return { ready, open };
 }

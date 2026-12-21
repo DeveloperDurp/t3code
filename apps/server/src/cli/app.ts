@@ -1,169 +1,97 @@
-// oxlint-disable effecttsgo/global-timers -- The Node socket client owns its response deadline and clears it on every completion path.
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect stat follows symlinks; IPC ownership validation requires lstat.
+// oxlint-disable effecttsgo/global-timers, effecttsgo/node-builtin-import, t3code/no-global-process-runtime -- Zero-Effect top-level keeps `t3 app` sub-150ms; Effect CLI loads lazily in loadAppCommand.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
-import {
-  DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
+import type {
   DesktopAppActivationErrorCode,
-  DesktopAppActivationFailure,
-  DesktopAppActivationListProjectsSuccess,
-  DesktopAppActivationOpenSuccess,
+  DesktopAppActivationPlatform,
+  DesktopAppActivationRequest,
+  DesktopAppActivationResponse,
   EnvironmentId,
-  type DesktopAppActivationPlatform,
-  type DesktopAppActivationRequest,
 } from "@t3tools/contracts";
 import {
   MACOS_SOCKET_RECLAIM_INTERVAL_MS,
   resolveDesktopAppControlAddress,
   type DesktopAppControlAddress,
 } from "@t3tools/shared/desktopAppControl";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Config from "effect/Config";
-import * as Console from "effect/Console";
-import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Option from "effect/Option";
-import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
-import { Argument, Command, Flag } from "effect/cli";
 
-import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
-import { baseDirFlag } from "./config.ts";
+type AppFlags = Partial<
+  Record<"listProjects" | "includeArchived" | "json" | "autoBalance", boolean | undefined> &
+    Record<"baseDir" | "workspaceRoot" | "projectKey" | "environment", string | undefined>
+>;
+type ListRes = Extract<DesktopAppActivationResponse, { readonly type: "list-projects" }>;
+type OpenRes = Exclude<Extract<DesktopAppActivationResponse, { readonly ok: true }>, ListRes>;
 
 const CLI_RESPONSE_TIMEOUT_MS = 17_000;
 const SOCKET_RETRY_MS = 200;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const DesktopAppListProjectsResponse = Schema.Union([
-  DesktopAppActivationListProjectsSuccess,
-  DesktopAppActivationFailure,
-]);
-const DesktopAppOpenResponse = Schema.Union([
-  DesktopAppActivationOpenSuccess,
-  DesktopAppActivationFailure,
-]);
-const decodeListProjectsResponse = Schema.decodeUnknownExit(DesktopAppListProjectsResponse);
-const decodeOpenResponse = Schema.decodeUnknownExit(DesktopAppOpenResponse);
-const encodePrettyJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown, { space: 2 }));
+const ERR_CODE =
+  /^(invalid-request|renderer-unavailable|environment-unavailable|platform-mismatch|project-not-found|auto-balance-unavailable|project-create-failed|thread-open-failed|request-timeout|internal-error)$/;
+const ne = (v: unknown) => typeof v === "string" && v.trim() !== "";
+const isDesktopPlatform = (p: NodeJS.Platform): p is DesktopAppActivationPlatform =>
+  p === "darwin" || p === "linux" || p === "win32";
 
-function decodeResponseForRequest<TRequest extends DesktopAppActivationRequest>(
-  request: TRequest,
-  value: unknown,
-): DesktopAppResponseForRequest<TRequest> | null {
-  if (request.type === "list-projects") {
-    const decoded = decodeListProjectsResponse(value);
-    return Exit.isSuccess(decoded)
-      ? (decoded.value as DesktopAppResponseForRequest<TRequest>)
+function decodeWire(
+  req: DesktopAppActivationRequest,
+  raw: unknown,
+): DesktopAppActivationResponse | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (r.version !== 1 || typeof r.ok !== "boolean" || !ne(r.requestId)) return null;
+  if (!r.ok) {
+    if (!ERR_CODE.test(String(r.code)) || !ne(r.message)) return null;
+    const [requestId, message] = [String(r.requestId).trim(), String(r.message).trim()];
+    return {
+      version: 1,
+      requestId,
+      ok: false,
+      code: r.code as DesktopAppActivationErrorCode,
+      message,
+    };
+  }
+  if (req.type !== "list-projects") {
+    return !("type" in r && r.type !== undefined) && ne(r.projectId) && ne(r.threadId)
+      ? (r as unknown as OpenRes)
       : null;
   }
-  const decoded = decodeOpenResponse(value);
-  return Exit.isSuccess(decoded) ? (decoded.value as DesktopAppResponseForRequest<TRequest>) : null;
+  const ok =
+    r.type === "list-projects" &&
+    typeof r.loadBalancingEnabled === "boolean" &&
+    Array.isArray(r.projects) &&
+    r.projects.every(
+      (g: Record<string, unknown>) =>
+        g &&
+        ne(g.projectKey) &&
+        ne(g.displayName) &&
+        ne(g.workspaceRoot) &&
+        Array.isArray(g.members) &&
+        g.members.every(
+          (m: Record<string, unknown>) =>
+            m &&
+            ne(m.environmentId) &&
+            ne(m.environmentLabel) &&
+            ne(m.projectId) &&
+            ne(m.workspaceRoot),
+        ),
+    );
+  return ok ? (r as unknown as ListRes) : null;
 }
 
-export class DesktopAppUsageError extends Schema.TaggedError<DesktopAppUsageError>()(
-  "DesktopAppUsageError",
-  { detail: Schema.String },
-) {
-  override get message(): string {
-    return this.detail;
-  }
-}
-
-export class DesktopAppSshUnsupportedError extends Schema.TaggedError<DesktopAppSshUnsupportedError>()(
-  "DesktopAppSshUnsupportedError",
-  {},
-) {
-  override get message(): string {
-    return "`t3 app` only controls a desktop app on the same machine. It cannot run over SSH.";
-  }
-}
-
-export class DesktopAppPlatformUnsupportedError extends Schema.TaggedError<DesktopAppPlatformUnsupportedError>()(
-  "DesktopAppPlatformUnsupportedError",
-  { platform: Schema.String },
-) {
-  override get message(): string {
-    return `\`t3 app\` is not supported on ${this.platform}.`;
-  }
-}
-
-export class DesktopAppUnreachableError extends Schema.TaggedError<DesktopAppUnreachableError>()(
-  "DesktopAppUnreachableError",
-  {
-    candidateAddresses: Schema.Array(Schema.String),
-    requestId: Schema.String,
-    target: Schema.String,
-    cause: Schema.Defect(),
-  },
-) {
-  override get message(): string {
-    return "Could not reach the T3 Code desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running T3 Code server is not enough.";
-  }
-}
-
-export class DesktopAppRequestFailedError extends Schema.TaggedError<DesktopAppRequestFailedError>()(
-  "DesktopAppRequestFailedError",
-  {
-    code: DesktopAppActivationErrorCode,
-    requestId: Schema.String,
-    target: Schema.String,
-    cause: Schema.Defect(),
-  },
-) {
-  override get message(): string {
-    const action =
-      this.target === "list-projects"
-        ? "T3 Code could not list projects"
-        : `T3 Code could not open ${this.target}`;
-    return `${action} (${this.code}).`;
-  }
-}
-
-function isDesktopPlatform(platform: NodeJS.Platform): platform is DesktopAppActivationPlatform {
-  return platform === "darwin" || platform === "linux" || platform === "win32";
-}
-
-function formatListedProjects(response: DesktopAppActivationListProjectsSuccess): string {
-  if (response.projects.length === 0) {
-    return "No projects found.";
-  }
-  return response.projects
-    .map((project) => {
-      const tags: string[] = [];
-      if (project.pinned) tags.push("pinned");
-      if (project.archived) tags.push("archived");
-      if (project.autoBalanceAvailable) tags.push("auto-balance");
-      const tagText = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
-      const hosts = project.members
-        .map((member) =>
-          member.connected ? member.environmentLabel : `${member.environmentLabel} (offline)`,
-        )
-        .join(", ");
-      return `${project.displayName}${tagText} (${hosts})\n  key: ${project.projectKey}\n  path: ${project.workspaceRoot}`;
-    })
-    .join("\n\n");
-}
-
-type DesktopAppResponseForRequest<TRequest extends DesktopAppActivationRequest> = TRequest extends {
-  readonly type: "list-projects";
-}
-  ? typeof DesktopAppListProjectsResponse.Type
-  : typeof DesktopAppOpenResponse.Type;
-
-async function sendDesktopAppActivationRequest<TRequest extends DesktopAppActivationRequest>(
+async function sendDesktopAppActivationRequest(
   input: {
     readonly address: DesktopAppControlAddress;
     readonly fallbackAddress?: DesktopAppControlAddress;
     readonly platform: DesktopAppActivationPlatform;
     readonly userId: number | undefined;
-    readonly request: TRequest;
+    readonly request: DesktopAppActivationRequest;
   },
   retryMs = input.platform === "darwin" ? MACOS_SOCKET_RECLAIM_INTERVAL_MS + SOCKET_RETRY_MS : 0,
-): Promise<DesktopAppResponseForRequest<TRequest>> {
+): Promise<DesktopAppActivationResponse> {
   // An older desktop may need one poll to reclaim the socket. Never replay a sent request.
-  const unavailable = async (error: Error): Promise<DesktopAppResponseForRequest<TRequest>> => {
+  const unavailable = async (error: Error) => {
     if (retryMs > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, SOCKET_RETRY_MS));
       return sendDesktopAppActivationRequest(input, retryMs - SOCKET_RETRY_MS);
@@ -203,7 +131,7 @@ async function sendDesktopAppActivationRequest<TRequest extends DesktopAppActiva
 
     const finish = (
       result:
-        | { readonly type: "success"; readonly response: DesktopAppResponseForRequest<TRequest> }
+        | { readonly type: "success"; readonly response: DesktopAppActivationResponse }
         | { readonly type: "failure"; readonly error: Error },
     ) => {
       if (settled) return;
@@ -215,10 +143,7 @@ async function sendDesktopAppActivationRequest<TRequest extends DesktopAppActiva
     };
 
     const timeout = setTimeout(() => {
-      finish({
-        type: "failure",
-        error: new Error("The desktop app did not respond in time."),
-      });
+      finish({ type: "failure", error: new Error("The desktop app did not respond in time.") });
     }, CLI_RESPONSE_TIMEOUT_MS);
 
     socket.once("connect", () => {
@@ -244,22 +169,12 @@ async function sendDesktopAppActivationRequest<TRequest extends DesktopAppActiva
         });
         return;
       }
-      const response = decodeResponseForRequest(input.request, parsed);
-      if (response === null) {
+      const decoded = decodeWire(input.request, parsed);
+      if (decoded === null || decoded.requestId !== input.request.requestId) {
         finish({ type: "failure", error: new Error("The desktop app response is invalid.") });
         return;
       }
-      if (response.requestId !== input.request.requestId) {
-        finish({
-          type: "failure",
-          error: new Error("The desktop app response did not match this request."),
-        });
-        return;
-      }
-      finish({
-        type: "success",
-        response,
-      });
+      finish({ type: "success", response: decoded });
     });
     socket.once("error", (error: NodeJS.ErrnoException) => {
       if (!settled && !connected && (error.code === "ENOENT" || error.code === "ECONNREFUSED")) {
@@ -277,265 +192,237 @@ async function sendDesktopAppActivationRequest<TRequest extends DesktopAppActiva
   });
 }
 
-const appEnvironment = Config.all({
-  t3Home: Config.String("T3CODE_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  sshConnection: Config.String("SSH_CONNECTION").pipe(Config.option),
-  sshTty: Config.String("SSH_TTY").pipe(Config.option),
-});
+async function executeApp(
+  f: AppFlags,
+  c: {
+    home: string;
+    cwd: string;
+    envHome?: string | undefined;
+    isSsh: boolean;
+    platform: NodeJS.Platform;
+    uid?: number | undefined;
+    reqId: string;
+  },
+): Promise<string | { tag: string; message: string; extra?: Record<string, unknown> }> {
+  const bad = (detail: string) => ({
+    tag: "DesktopAppUsageError",
+    message: detail,
+    extra: { detail },
+  });
+  const p = f.workspaceRoot !== undefined;
+  const k = f.projectKey !== undefined;
+  const e = f.environment !== undefined;
+  if (f.listProjects && (p || k || f.autoBalance || e))
+    return bad("`--list-projects` cannot be combined with target flags.");
+  if (!f.listProjects && f.includeArchived)
+    return bad("`--include-archived` requires `--list-projects`.");
+  if (k && p) return bad("`--project-key` cannot be combined with a workspace path.");
+  if (f.autoBalance && e) return bad("`--auto-balance` cannot be combined with `--environment`.");
+  if ((f.autoBalance || e) && !k)
+    return bad("`--auto-balance` and `--environment` require `--project-key`.");
+  if (k && !f.projectKey?.trim()) return bad("`--project-key` cannot be empty.");
+  if (e && !f.environment?.trim()) return bad("`--environment` cannot be empty.");
+  if (c.isSsh)
+    return { tag: "DesktopAppSshUnsupportedError", message: "`t3 app` cannot run over SSH." };
+  const { platform, uid: userId, reqId: requestId } = c;
+  if (!isDesktopPlatform(platform))
+    return {
+      tag: "DesktopAppPlatformUnsupportedError",
+      message: `\`t3 app\` is unsupported on ${platform}.`,
+      extra: { platform },
+    };
 
-const runAppCommand = Effect.fn("cli.app")(function* (flags: {
-  readonly baseDir: Option.Option<string>;
-  readonly workspaceRoot: Option.Option<string>;
-  readonly listProjects: boolean;
-  readonly includeArchived: boolean;
-  readonly json: boolean;
-  readonly projectKey: Option.Option<string>;
-  readonly autoBalance: boolean;
-  readonly environment: Option.Option<string>;
-}) {
-  const hasWorkspaceRoot = Option.isSome(flags.workspaceRoot);
-  const hasProjectKey = Option.isSome(flags.projectKey);
-  const hasEnvironment = Option.isSome(flags.environment);
-
-  if (flags.listProjects) {
-    if (hasWorkspaceRoot || hasProjectKey || flags.autoBalance || hasEnvironment) {
-      return yield* new DesktopAppUsageError({
-        detail:
-          "`--list-projects` cannot be combined with a workspace path, `--project-key`, `--auto-balance`, or `--environment`.",
-      });
-    }
-  } else if (flags.includeArchived) {
-    return yield* new DesktopAppUsageError({
-      detail: "`--include-archived` can only be used with `--list-projects`.",
-    });
-  }
-
-  if (hasProjectKey && hasWorkspaceRoot) {
-    return yield* new DesktopAppUsageError({
-      detail: "`--project-key` cannot be combined with a workspace path.",
-    });
-  }
-  if (flags.autoBalance && hasEnvironment) {
-    return yield* new DesktopAppUsageError({
-      detail: "`--auto-balance` cannot be combined with `--environment`.",
-    });
-  }
-  if ((flags.autoBalance || hasEnvironment) && !hasProjectKey) {
-    return yield* new DesktopAppUsageError({
-      detail: "`--auto-balance` and `--environment` require `--project-key`.",
-    });
-  }
-
-  const trimmedProjectKey = Option.isSome(flags.projectKey) ? flags.projectKey.value.trim() : null;
-  if (hasProjectKey && (!trimmedProjectKey || trimmedProjectKey.length === 0)) {
-    return yield* new DesktopAppUsageError({ detail: "`--project-key` cannot be empty." });
-  }
-  const trimmedEnvironmentId = Option.isSome(flags.environment)
-    ? flags.environment.value.trim()
-    : null;
-  if (hasEnvironment && (!trimmedEnvironmentId || trimmedEnvironmentId.length === 0)) {
-    return yield* new DesktopAppUsageError({ detail: "`--environment` cannot be empty." });
-  }
-
-  const environment = yield* appEnvironment;
-  const hostPlatform = yield* HostProcess.Platform;
-  if (Option.isSome(environment.sshConnection) || Option.isSome(environment.sshTty)) {
-    return yield* new DesktopAppSshUnsupportedError({});
-  }
-  if (!isDesktopPlatform(hostPlatform)) {
-    return yield* new DesktopAppPlatformUnsupportedError({ platform: hostPlatform });
-  }
-
-  const path = yield* Path.Path;
-  const configuredBaseDir = Option.getOrUndefined(flags.baseDir) ?? environment.t3Home;
-  const baseDir = yield* resolveBaseDir(configuredBaseDir);
-  const allowDevFallback = Option.isNone(flags.baseDir) && !environment.t3Home?.trim();
-  const userId = yield* HostProcess.UserId;
-  const resolveAddress = (stateSubdirectory: "userdata" | "dev") =>
+  const expand = (s: string) =>
+    s === "~" ? c.home : /^~[/\\]/.test(s) ? NodePath.join(c.home, s.slice(2)) : s;
+  const home = (f.baseDir ?? c.envHome)?.trim();
+  const baseDir = NodePath.resolve(home ? expand(home) : NodePath.join(c.home, ".t3"));
+  const addr = (sub: "userdata" | "dev") =>
     resolveDesktopAppControlAddress({
-      stateDir: path.join(baseDir, stateSubdirectory),
-      platform: hostPlatform,
+      stateDir: NodePath.join(baseDir, sub),
+      platform,
       tempDir: NodeOS.tmpdir(),
       userId,
-      joinPath: path.join,
+      joinPath: NodePath.join,
     });
-  const random = yield* SecureRandom.SecureRandom;
-  const requestId = yield* random.uuidV4();
-
-  const address = resolveAddress("userdata");
-  const fallbackAddress = allowDevFallback ? resolveAddress("dev") : undefined;
-  const candidateAddresses =
-    fallbackAddress === undefined ? [address.address] : [address.address, fallbackAddress.address];
-
-  if (flags.listProjects) {
-    const listRequest = {
-      version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
-      requestId,
-      type: "list-projects" as const,
-      ...(flags.includeArchived ? { includeArchived: true } : {}),
-    };
-    const response = yield* Effect.tryPromise({
-      try: () =>
-        sendDesktopAppActivationRequest({
-          address,
-          platform: hostPlatform,
-          userId,
-          ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
-          request: listRequest,
-        }),
-      catch: (cause) =>
-        new DesktopAppUnreachableError({
-          candidateAddresses,
-          requestId,
-          target: "list-projects",
-          cause,
-        }),
-    });
-    if (!response.ok) {
-      return yield* new DesktopAppRequestFailedError({
-        code: response.code,
-        requestId: response.requestId,
-        target: "list-projects",
-        cause: response,
-      });
-    }
-    if (flags.json) {
-      yield* Console.log(
-        yield* encodePrettyJson({
-          loadBalancingEnabled: response.loadBalancingEnabled,
-          projects: response.projects,
-        }),
-      );
-      return;
-    }
-    yield* Console.log(formatListedProjects(response));
-    return;
-  }
-
-  let openRequest: Extract<
-    DesktopAppActivationRequest,
-    { readonly type: "open-workspace" | "open-project" }
-  >;
-  let target: string;
-  let resolvedWorkspaceRoot: string | null = null;
-  if (trimmedProjectKey !== null) {
-    target = trimmedProjectKey;
-    openRequest = {
-      version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
-      requestId,
-      type: "open-project",
-      projectKey: trimmedProjectKey,
-      ...(flags.autoBalance
-        ? { environmentSelection: "auto" as const }
-        : trimmedEnvironmentId !== null
-          ? {
-              environmentSelection: "manual" as const,
-              environmentId: EnvironmentId.make(trimmedEnvironmentId),
-            }
-          : {}),
-    };
-  } else {
-    const rawWorkspaceRoot =
-      Option.getOrUndefined(flags.workspaceRoot) ?? (yield* HostProcess.WorkingDirectory);
-    resolvedWorkspaceRoot = path.resolve(yield* expandHomePath(rawWorkspaceRoot));
-    target = resolvedWorkspaceRoot;
-    openRequest = {
-      version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
-      requestId,
-      type: "open-workspace",
-      workspaceRoot: resolvedWorkspaceRoot,
-      platform: hostPlatform,
-    };
-  }
-
-  const response = yield* Effect.tryPromise({
-    try: () =>
-      sendDesktopAppActivationRequest({
-        address,
-        platform: hostPlatform,
-        userId,
-        ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
-        request: openRequest,
-      }),
-    catch: (cause) =>
-      new DesktopAppUnreachableError({
-        candidateAddresses,
+  const address = addr("userdata");
+  const fallback = f.baseDir === undefined && !c.envHome?.trim() ? addr("dev") : undefined;
+  const key = f.projectKey?.trim() ?? null;
+  const env = f.environment?.trim() ?? null;
+  const ws = !f.listProjects && !key ? NodePath.resolve(expand(f.workspaceRoot ?? c.cwd)) : null;
+  const target = f.listProjects ? "list-projects" : (key ?? ws!);
+  const sel = f.autoBalance
+    ? { environmentSelection: "auto" as const }
+    : env
+      ? { environmentSelection: "manual" as const, environmentId: env as EnvironmentId }
+      : {};
+  const request: DesktopAppActivationRequest = f.listProjects
+    ? {
+        version: 1,
         requestId,
-        target,
-        cause,
-      }),
-  });
-  if (!response.ok) {
-    return yield* new DesktopAppRequestFailedError({
-      code: response.code,
-      requestId: response.requestId,
-      target,
-      cause: response,
+        type: "list-projects",
+        ...(f.includeArchived && { includeArchived: true }),
+      }
+    : key !== null
+      ? { version: 1, requestId, type: "open-project", projectKey: key, ...sel }
+      : { version: 1, requestId, type: "open-workspace", workspaceRoot: ws!, platform };
+  let res: DesktopAppActivationResponse;
+  try {
+    res = await sendDesktopAppActivationRequest({
+      address,
+      platform,
+      userId,
+      ...(fallback && { fallbackAddress: fallback }),
+      request,
     });
+  } catch (cause) {
+    const candidateAddresses = fallback ? [address.address, fallback.address] : [address.address];
+    return {
+      tag: "DesktopAppUnreachableError",
+      message:
+        "Could not reach the T3 Code desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running T3 Code server is not enough.",
+      extra: { candidateAddresses, requestId, workspaceRoot: target, cause },
+    };
   }
-
-  if (flags.json) {
-    yield* Console.log(
-      yield* encodePrettyJson({
-        ok: true,
-        projectId: response.projectId,
-        threadId: response.threadId,
-        ...(response.environmentId === undefined ? {} : { environmentId: response.environmentId }),
-        ...(response.projectKey === undefined ? {} : { projectKey: response.projectKey }),
-        ...(response.environmentSelection === undefined
-          ? {}
-          : { environmentSelection: response.environmentSelection }),
-        ...(resolvedWorkspaceRoot === null ? {} : { workspaceRoot: resolvedWorkspaceRoot }),
-      }),
+  if (!res.ok)
+    return {
+      tag: "DesktopAppRequestFailedError",
+      message: `T3 Code could not ${target === "list-projects" ? "list projects" : `open ${target}`} (${res.code}).`,
+      extra: { code: res.code, requestId, workspaceRoot: target, cause: res },
+    };
+  if ("type" in res) {
+    if (f.json)
+      return JSON.stringify(
+        { loadBalancingEnabled: res.loadBalancingEnabled, projects: res.projects },
+        null,
+        2,
+      );
+    return (
+      res.projects
+        .map((g) => {
+          const t = [
+            g.pinned && "pinned",
+            g.archived && "archived",
+            g.autoBalanceAvailable && "auto-balance",
+          ].filter(Boolean);
+          const h = g.members
+            .map((m) => (m.connected ? m.environmentLabel : `${m.environmentLabel} (offline)`))
+            .join(", ");
+          return `${g.displayName}${t.length ? ` [${t.join(", ")}]` : ""} (${h})\n  key: ${g.projectKey}\n  path: ${g.workspaceRoot}`;
+        })
+        .join("\n\n") || "No projects found."
     );
-    return;
   }
+  if (f.json)
+    return JSON.stringify(
+      { ...res, version: undefined, requestId: undefined, ...(ws && { workspaceRoot: ws }) },
+      null,
+      2,
+    );
+  const suffix =
+    key === null
+      ? ""
+      : res.environmentSelection === "auto"
+        ? " (auto-balance)"
+        : env
+          ? ` on ${env}`
+          : "";
+  return `Opened ${key ?? ws} in T3 Code${suffix}.`;
+}
 
-  if (trimmedProjectKey !== null) {
-    if (response.environmentSelection === "auto") {
-      yield* Console.log(`Opened ${trimmedProjectKey} in T3 Code (auto-balance).`);
-    } else if (trimmedEnvironmentId !== null) {
-      yield* Console.log(`Opened ${trimmedProjectKey} in T3 Code on ${trimmedEnvironmentId}.`);
-    } else {
-      yield* Console.log(`Opened ${trimmedProjectKey} in T3 Code.`);
-    }
-    return;
+/** Handles `t3 app` without loading Effect CLI / contracts; returns false for `--help` etc. */
+export async function tryRunAppCliFastPath(argv: ReadonlyArray<string>): Promise<boolean> {
+  const f: Record<string, string | boolean | undefined> = {};
+  for (let i = 0, rest = false; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (!rest && a === "--") rest = true;
+    else if (!rest && a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const k = (eq < 0 ? a.slice(2) : a.slice(2, eq)).replace(/-([a-z])/g, (_, c: string) =>
+        c.toUpperCase(),
+      );
+      const val = eq < 0 ? undefined : a.slice(eq + 1);
+      if (/^(listProjects|includeArchived|json|autoBalance)$/.test(k)) {
+        if (val !== undefined && val !== "true" && val !== "false") return false;
+        f[k] = val !== "false";
+      } else if (/^(baseDir|projectKey|environment)$/.test(k)) {
+        if ((f[k] = val ?? argv[++i]) === undefined) return false;
+      } else return false;
+    } else if (!rest && a.startsWith("-")) return false;
+    else if (f.workspaceRoot === undefined) f.workspaceRoot = a;
+    else return false;
   }
+  const res = await executeApp(f as AppFlags, {
+    home: NodeOS.homedir(),
+    cwd: process.cwd(),
+    envHome: process.env.T3CODE_HOME,
+    isSsh: process.env.SSH_CONNECTION !== undefined || process.env.SSH_TTY !== undefined,
+    platform: process.platform,
+    uid: typeof process.getuid === "function" ? process.getuid() : undefined,
+    reqId: NodeCrypto.randomUUID(),
+  });
+  if (typeof res === "string") process.stdout.write(`${res}\n`);
+  else {
+    process.stderr.write(`${res.tag}: ${res.message}\n`);
+    process.exitCode = 1;
+  }
+  return true;
+}
 
-  yield* Console.log(`Opened ${resolvedWorkspaceRoot} in T3 Code.`);
-});
-
-export const appCommand = Command.make("app", {
-  baseDir: baseDirFlag,
-  listProjects: Flag.Boolean("list-projects").pipe(
-    Flag.withDescription("List grouped projects from the running T3 Code desktop app."),
-    Flag.withDefault(false),
-  ),
-  includeArchived: Flag.Boolean("include-archived").pipe(
-    Flag.withDescription("Include archived projects when using `--list-projects`."),
-    Flag.withDefault(false),
-  ),
-  json: Flag.Boolean("json").pipe(
-    Flag.withDescription("Emit JSON instead of human-readable output."),
-    Flag.withDefault(false),
-  ),
-  projectKey: Flag.String("project-key").pipe(
-    Flag.withDescription("Open a grouped project by its logical key."),
-    Flag.optional,
-  ),
-  autoBalance: Flag.Boolean("auto-balance").pipe(
-    Flag.withDescription("Use T3 Code's native Auto balance when opening `--project-key`."),
-    Flag.withDefault(false),
-  ),
-  environment: Flag.String("environment").pipe(
-    Flag.withDescription("Open `--project-key` on a specific connected environment id."),
-    Flag.optional,
-  ),
-  workspaceRoot: Argument.String("path").pipe(
-    Argument.withDescription("Project directory. Default: current directory."),
-    Argument.optional,
-  ),
-}).pipe(
-  Command.withDescription("Control or open a project in the running T3 Code desktop app."),
-  Command.withHandler(runAppCommand),
-);
+export async function loadAppCommand() {
+  const [fx, { SecureRandom }, HP, cli, cfg] = await Promise.all([
+    import("effect"),
+    import("effect/crypto/SecureRandom"),
+    import("@t3tools/shared/HostProcess"),
+    import("effect/cli"),
+    import("./config.ts"),
+  ]);
+  const bool = (n: string, d: string) =>
+    cli.Flag.Boolean(n).pipe(cli.Flag.withDescription(d), cli.Flag.withDefault(false));
+  const str = (n: string, d: string) =>
+    cli.Flag.String(n).pipe(cli.Flag.withDescription(d), cli.Flag.optional);
+  const envOpt = (k: string) => fx.Config.String(k).pipe(fx.Config.option);
+  return cli.Command.make("app", {
+    baseDir: cfg.baseDirFlag,
+    listProjects: bool("list-projects", "List grouped projects."),
+    includeArchived: bool("include-archived", "Include archived projects."),
+    json: bool("json", "Emit JSON output."),
+    projectKey: str("project-key", "Open grouped project by key."),
+    autoBalance: bool("auto-balance", "Auto-balance (returns initial checkout)."),
+    environment: str("environment", "Target connected environment id."),
+    workspaceRoot: cli.Argument.String("path").pipe(
+      cli.Argument.withDescription("Project directory."),
+      cli.Argument.optional,
+    ),
+  }).pipe(
+    cli.Command.withDescription("Open a project in the running T3 Code desktop app."),
+    cli.Command.withHandler(
+      fx.Effect.fn("cli.app")(function* (raw) {
+        const opt = fx.Option.getOrUndefined;
+        const flags: AppFlags = {
+          ...raw,
+          baseDir: opt(raw.baseDir),
+          workspaceRoot: opt(raw.workspaceRoot),
+          projectKey: opt(raw.projectKey),
+          environment: opt(raw.environment),
+        };
+        const ctx = {
+          home: yield* HP.HomeDirectory,
+          cwd: yield* HP.WorkingDirectory,
+          envHome: opt(yield* envOpt("T3CODE_HOME")),
+          isSsh:
+            fx.Option.isSome(yield* envOpt("SSH_CONNECTION")) ||
+            fx.Option.isSome(yield* envOpt("SSH_TTY")),
+          platform: yield* HP.Platform,
+          uid: yield* HP.UserId,
+          reqId: yield* (yield* SecureRandom).uuidV4(),
+        };
+        const res = yield* fx.Effect.promise(() => executeApp(flags, ctx));
+        if (typeof res === "string") return yield* fx.Console.log(res);
+        return yield* Object.assign(
+          new (fx.Data.TaggedError(res.tag)<Record<string, unknown>>)(res.extra ?? {}),
+          { message: res.message },
+        );
+      }),
+    ),
+  );
+}

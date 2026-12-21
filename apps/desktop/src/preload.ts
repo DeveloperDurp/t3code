@@ -434,17 +434,12 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       };
     },
     onCancel: (listener) => {
-      const wrappedListener = (_event: Electron.IpcRendererEvent, requestId: unknown) => {
-        if (typeof requestId !== "string") return;
-        listener(requestId);
+      const wrapped = (_event: Electron.IpcRendererEvent, requestId: unknown) => {
+        if (typeof requestId === "string") listener(requestId);
       };
-      ipcRenderer.on(IpcChannels.DESKTOP_APP_ACTIVATION_CANCEL_CHANNEL, wrappedListener);
-      return () => {
-        ipcRenderer.removeListener(
-          IpcChannels.DESKTOP_APP_ACTIVATION_CANCEL_CHANNEL,
-          wrappedListener,
-        );
-      };
+      const ch = IpcChannels.DESKTOP_APP_ACTIVATION_CANCEL_CHANNEL;
+      ipcRenderer.on(ch, wrapped);
+      return () => ipcRenderer.removeListener(ch, wrapped);
     },
   },
   preview: {

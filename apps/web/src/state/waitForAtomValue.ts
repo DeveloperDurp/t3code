@@ -7,12 +7,10 @@ export async function waitForAtomValue<A>(input: {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal | undefined;
 }): Promise<boolean> {
+  if (input.signal?.aborted) return false;
   const read = () => input.registry.get(input.atom);
   if (input.predicate(read())) {
     return true;
-  }
-  if (input.signal?.aborted) {
-    return false;
   }
 
   return await new Promise<boolean>((resolve) => {
@@ -21,9 +19,7 @@ export async function waitForAtomValue<A>(input: {
     let unsubscribe: (() => void) | null = null;
     let unsubscribeWhenReady = false;
 
-    const onAbort = () => {
-      finish(false);
-    };
+    const onAbort = () => finish(false);
 
     const finish = (result: boolean) => {
       if (settled) {

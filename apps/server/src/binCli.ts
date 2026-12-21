@@ -15,7 +15,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import packageJson from "../package.json" with { type: "json" };
 import type { acpMcpBridgeCommand, acpMcpCallCommand } from "./cli/acpMcpBridge.ts";
-import type { appCommand } from "./cli/app.ts";
+import type { loadAppCommand } from "./cli/app.ts";
 import type { authCommand } from "./cli/auth.ts";
 import type { browserCommand } from "./cli/browser.ts";
 import type { claudeHistoryCommand } from "./cli/claudeHistory.ts";
@@ -123,7 +123,7 @@ type LoadedCliSubcommand =
   | typeof acpMcpCallCommand
   | typeof startCommand
   | typeof serveCommand
-  | typeof appCommand
+  | Awaited<ReturnType<typeof loadAppCommand>>
   | typeof pairCommand
   | typeof authCommand
   | typeof environmentCommand
@@ -196,7 +196,7 @@ function makeSubcommandEntries(
     {
       name: "app",
       description: "Open a project in the running T3 Code desktop app.",
-      load: () => import("./cli/app.ts").then((m) => m.appCommand),
+      load: () => import("./cli/app.ts").then((m) => m.loadAppCommand()),
     },
     {
       name: "pair",
