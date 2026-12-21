@@ -55,9 +55,9 @@ async function waitForLocalTargetWithAbort(signal?: AbortSignal): Promise<void> 
   });
 }
 
-async function waitForCatalogReadyWithAbort(signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return;
-  await waitForAtomValue({
+async function waitForCatalogReadyWithAbort(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
+  return await waitForAtomValue({
     registry: appAtomRegistry,
     atom: allEnvironmentShellsBootstrappedAtom,
     predicate: (isReady) => isReady,

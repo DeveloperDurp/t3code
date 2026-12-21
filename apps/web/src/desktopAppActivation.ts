@@ -64,7 +64,7 @@ export interface DesktopAppActivationDependencies extends DesktopAppOpenWorkspac
     readonly includeArchived: boolean;
   }) => DesktopAppActivationProjectCatalog;
   readonly waitForLocalTarget?: (signal?: AbortSignal) => Promise<void>;
-  readonly waitForCatalogReady?: (signal?: AbortSignal) => Promise<void>;
+  readonly waitForCatalogReady?: (signal?: AbortSignal) => Promise<boolean>;
 }
 
 function failure(
@@ -235,7 +235,12 @@ async function handleOpenProjectRequest(
     );
   }
 
-  const catalog = dependencies.listProjects({ includeArchived: true });
+  let catalog: DesktopAppActivationProjectCatalog;
+  try {
+    catalog = dependencies.listProjects({ includeArchived: true });
+  } catch {
+    return failure(request.requestId, "internal-error", "T3 Code could not list projects.");
+  }
   const group =
     catalog.projects.find((candidate) => candidate.projectKey === request.projectKey) ?? null;
   if (group === null) {
@@ -373,9 +378,16 @@ export async function handleDesktopAppActivationRequest(
   }
 
   if (dependencies.waitForCatalogReady) {
-    await dependencies.waitForCatalogReady(signal);
+    const ready = await dependencies.waitForCatalogReady(signal);
     if (signal?.aborted) {
       return cancelledFailure(request.requestId);
+    }
+    if (!ready) {
+      return failure(
+        request.requestId,
+        "request-timeout",
+        "The desktop app did not finish loading projects in time.",
+      );
     }
   }
 

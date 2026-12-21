@@ -41,11 +41,7 @@ export function selectLogicalProjectEnvironmentProjects(
   const selected: Array<readonly [EnvironmentId, ProjectId]> = [];
   for (const [environmentId, envProjects] of matchingByEnvironment) {
     const active = envProjects.filter(isPickableProjectMember);
-    if (
-      hasAnyActiveProject &&
-      active.length === 0 &&
-      environmentId !== activeProject.environmentId
-    ) {
+    if (hasAnyActiveProject && active.length === 0) {
       continue;
     }
     const chosen = selectGroupDefaultProject(active.length > 0 ? active : envProjects);

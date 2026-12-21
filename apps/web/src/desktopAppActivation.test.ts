@@ -374,8 +374,8 @@ describe("desktop app activation", () => {
     expect(ordered.map((member) => member.id)).toEqual([otherEnvRootId, rootId, nestedId]);
   });
 
-  it("isolates local workspace readiness from catalog readiness and respects catalog abort", async () => {
-    const waitForCatalogReady = vi.fn(async () => undefined);
+  it("isolates local workspace readiness from catalog readiness and respects catalog abort and timeout", async () => {
+    const waitForCatalogReady = vi.fn(async () => true);
     const localResponse = await handleDesktopAppActivationRequest(
       request,
       dependencies({ waitForCatalogReady }),
@@ -391,11 +391,22 @@ describe("desktop app activation", () => {
         listProjects,
         waitForCatalogReady: async () => {
           controller.abort();
+          return false;
         },
       }),
       controller.signal,
     );
     expect(abortedCatalogResponse).toMatchObject({ ok: false, code: "renderer-unavailable" });
+    expect(listProjects).not.toHaveBeenCalled();
+
+    const timedOutCatalogResponse = await handleDesktopAppActivationRequest(
+      { version: 1, requestId: "req-catalog-timeout", type: "list-projects" },
+      dependencies({
+        listProjects,
+        waitForCatalogReady: async () => false,
+      }),
+    );
+    expect(timedOutCatalogResponse).toMatchObject({ ok: false, code: "request-timeout" });
     expect(listProjects).not.toHaveBeenCalled();
   });
 
@@ -411,6 +422,27 @@ describe("desktop app activation", () => {
     expect(listFailure).toEqual({
       version: 1,
       requestId: "req-list-err",
+      ok: false,
+      code: "internal-error",
+      message: "T3 Code could not list projects.",
+    });
+
+    const openProjectListFailure = await handleDesktopAppActivationRequest(
+      {
+        version: 1,
+        requestId: "req-open-list-err",
+        type: "open-project",
+        projectKey: singleRemoteGroup.projectKey,
+      },
+      dependencies({
+        listProjects: () => {
+          throw new Error("SECRET_CATALOG_CRASH");
+        },
+      }),
+    );
+    expect(openProjectListFailure).toEqual({
+      version: 1,
+      requestId: "req-open-list-err",
       ok: false,
       code: "internal-error",
       message: "T3 Code could not list projects.",
@@ -504,5 +536,13 @@ describe("desktop app activation", () => {
     );
 
     expect(selected).toEqual([[remoteEnvA, rootActiveA.id]]);
+
+    const selectedFromArchivedCurrent = selectLogicalProjectEnvironmentProjects(
+      archivedOnlyB,
+      [archivedRootA, nestedActiveA, rootActiveA, archivedOnlyB],
+      { sidebarProjectGroupingMode: "repository", sidebarProjectGroupingOverrides: {} },
+    );
+
+    expect(selectedFromArchivedCurrent).toEqual([[remoteEnvA, rootActiveA.id]]);
   });
 });

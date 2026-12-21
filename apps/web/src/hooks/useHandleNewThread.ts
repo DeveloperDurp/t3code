@@ -315,6 +315,19 @@ export function createNewThreadHandler(router: AnyRouter) {
           : {}),
       };
     };
+    const canPreserveDraftProjectForAuto = (
+      draft: Pick<DraftThreadState, "environmentId" | "projectId">,
+    ): boolean => {
+      const existingProject = readProjects().find(
+        (candidate) =>
+          candidate.environmentId === draft.environmentId && candidate.id === draft.projectId,
+      );
+      if (!existingProject || existingProject.archivedAt != null) return false;
+      return (
+        deriveLogicalProjectKeyFromSettings(existingProject, projectGroupingSettings) ===
+        logicalProjectKey
+      );
+    };
     const group = options?.group;
     const storedDraftThread = getDraftSessionByLogicalProjectKey(logicalProjectKey, group?.id);
     const storedDraftThreadRef = storedDraftThread
@@ -347,7 +360,9 @@ export function createNewThreadHandler(router: AnyRouter) {
         // For an already-open empty draft entering Auto balance, keep its physical project until
         // native Auto routing resolves so destination workspace defaults run when Auto moves it.
         const targetProjectRef =
-          isDraftAlreadyOpen && options?.environmentSelection === "auto"
+          isDraftAlreadyOpen &&
+          options?.environmentSelection === "auto" &&
+          canPreserveDraftProjectForAuto(emptyStoredDraftThread)
             ? scopeProjectRef(
                 emptyStoredDraftThread.environmentId,
                 emptyStoredDraftThread.projectId,
@@ -445,7 +460,8 @@ export function createNewThreadHandler(router: AnyRouter) {
       !hasContent(currentRouteTarget.draftId)
     ) {
       const targetProjectRef =
-        options?.environmentSelection === "auto"
+        options?.environmentSelection === "auto" &&
+        canPreserveDraftProjectForAuto(latestActiveDraftThread)
           ? scopeProjectRef(
               latestActiveDraftThread.environmentId,
               latestActiveDraftThread.projectId,

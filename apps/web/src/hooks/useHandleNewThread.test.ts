@@ -250,15 +250,24 @@ vi.mock("@t3tools/client-runtime/state/project-grouping", () => ({
   selectProjectGroupingSettings: () => ({}),
 }));
 vi.mock("../state/entities", () => {
-  const project = {
+  const remoteProject = {
     id: "project-remote",
     environmentId: "environment-ssh",
     workspaceRoot: "/remote/project",
     defaultThreadEnvMode: null,
     defaultModelSelection: null,
+    archivedAt: null,
+  };
+  const localProject = {
+    id: "project-local",
+    environmentId: "environment-primary",
+    workspaceRoot: "/local/project",
+    defaultThreadEnvMode: null,
+    defaultModelSelection: null,
+    archivedAt: null,
   };
   return {
-    readProjects: () => [project],
+    readProjects: () => [remoteProject, localProject],
     readThreadShell: () => null,
     readThreadShells: () => [],
     useProjects: () => [],
@@ -445,6 +454,34 @@ describe("useNewThreadHandler", () => {
         loadBalancedEnvironmentId: null,
         worktreePath: null,
         branch: null,
+      }),
+    );
+
+    // Already-open empty draft referencing a removed/stale checkout falls back to the target ref.
+    testState.reset({
+      draftId: "draft-open-stale",
+      environmentId: "environment-stale",
+      projectId: "project-removed",
+      promotedTo: null,
+      threadId: "thread-open-stale",
+      envMode: "worktree",
+      worktreePath: null,
+      branch: "main",
+    } as never);
+    testState.openEmptyDraft("draft-open-stale");
+
+    await useNewThreadHandler()(
+      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      { environmentSelection: "auto", loadBalancedEnvironmentId: null },
+    );
+
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+      "remote-project",
+      { environmentId: "environment-ssh", projectId: "project-remote" },
+      "draft-open-stale",
+      expect.objectContaining({
+        environmentSelection: "auto",
+        loadBalancedEnvironmentId: null,
       }),
     );
 
