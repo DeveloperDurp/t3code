@@ -10,11 +10,12 @@ import { useMessages, msg } from "gt-react";
 import { handleDesktopAppActivationRequest } from "../desktopAppActivation";
 
 import { newProjectId } from "../lib/utils";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readProjects, waitForProject } from "../state/entities";
 import { readEnvironment, useEnvironmentConnectedWithConfig } from "../state/environments";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { projectEnvironment } from "../state/projects";
-import { useEnvironmentShellHasSnapshot } from "../state/shell";
+import { environmentShell, useEnvironmentShellHasSnapshot } from "../state/shell";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { reportProjectFailure } from "./useProjectGroupUpdate";
@@ -38,14 +39,19 @@ export function useOpenLocalWorkspace() {
   const shellHasSnapshot = useEnvironmentShellHasSnapshot(localEnvironmentId);
   const ready = localConnectedWithConfig && shellHasSnapshot;
 
-  const open = (request: DesktopAppActivationRequest) =>
+  const open = (
+    request: DesktopAppActivationRequest,
+    extra?: Partial<Parameters<typeof handleDesktopAppActivationRequest>[1]>,
+  ) =>
     handleDesktopAppActivationRequest(request, {
       getTarget: () => {
-        if (localEnvironmentId === null) return null;
-        const localEnvironment = readEnvironment(localEnvironmentId);
+        const currentId = appAtomRegistry.get(localEnvironmentIdAtom);
+        if (currentId === null) return null;
+        const localEnvironment = readEnvironment(currentId);
         if (
           localEnvironment?.connection.phase !== "connected" ||
-          localEnvironment.serverConfig === null
+          localEnvironment.serverConfig === null ||
+          !appAtomRegistry.get(environmentShell.hasSnapshotAtom(currentId))
         ) {
           return null;
         }
@@ -82,7 +88,7 @@ export function useOpenLocalWorkspace() {
       waitForProject: async (projectRef) => {
         await waitForProject(projectRef);
       },
-      openThread: (projectRef) => {
+      openThread: (projectRef, options) => {
         const project = readProjects().find(
           (candidate) =>
             candidate.environmentId === projectRef.environmentId &&
@@ -97,8 +103,9 @@ export function useOpenLocalWorkspace() {
             reportProjectFailure(m(msg("Failed to unarchive project")), result, m),
           );
         }
-        return openThread(projectRef);
+        return openThread(projectRef, options);
       },
+      ...extra,
     });
 
   return { ready, open };

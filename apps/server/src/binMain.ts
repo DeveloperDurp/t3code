@@ -11,6 +11,10 @@ export async function runCliCommand() {
     printCliVersion();
     return;
   }
+  if (command === "app") {
+    const { tryRunAppCliFastPath } = await import("./cli/app.ts");
+    if (await tryRunAppCliFastPath(process.argv.slice(3))) return;
+  }
   // Install the socket guards before importing code that can open outbound connections.
   // Fast paths such as the Cursor SDK worker never reach runCli, so they need these here too.
   const { extendConnectionAttemptTimeout, ignoreMacosTypeOfServiceEinval } =

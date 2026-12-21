@@ -9,14 +9,15 @@ import {
   toSortableTimestamp,
 } from "@t3tools/client-runtime/state/thread-sort";
 import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@t3tools/contracts";
-import type { SidebarProjectSortOrder } from "@t3tools/contracts/settings";
+import type { ClientSettings, SidebarProjectSortOrder } from "@t3tools/contracts/settings";
 import { Atom } from "effect/reactivity";
 import { useMessages } from "gt-react";
 
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { useEnvironmentIdentities, usePrimaryEnvironmentId } from "../state/environments";
-import { useProjects } from "../state/entities";
+import { readProjects, useProjects } from "../state/entities";
 import { environmentProjects } from "../state/projects";
 import { environmentThreadShells } from "../state/threads";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
@@ -198,4 +199,36 @@ export function useSidebarProjectGroups(excludedEnvironmentIds?: ReadonlySet<Env
     resolve,
   );
   return sortLogicalProjectsByRanks(unsortedGroups, ranks);
+}
+
+export function readSidebarProjectGroups(
+  settings: ClientSettings,
+  primaryEnvironmentId: EnvironmentId | null,
+  resolveEnvironmentLabel: (id: EnvironmentId) => string | null,
+) {
+  const projects = readProjects();
+  const sortOrder = settings.sidebarProjectSortOrder;
+  return sortLogicalProjectsByRanks(
+    buildSidebarProjectSnapshots({
+      projects:
+        sortOrder === "manual"
+          ? orderItemsByPreferredIds({
+              items: projects,
+              preferredIds: useUiStateStore.getState().projectOrder,
+              getId: getProjectOrderKey,
+              getPreferenceIds: (p) => [
+                getProjectOrderKey(p),
+                legacyProjectCwdPreferenceKey(p.workspaceRoot),
+              ],
+            })
+          : projects,
+      groupScratchProjects: true,
+      settings: selectProjectGroupingSettings(settings),
+      primaryEnvironmentId,
+      resolveEnvironmentLabel,
+    }),
+    sortOrder === "manual"
+      ? []
+      : appAtomRegistry.get(projectSortRanksAtomFamily(`${sortOrder}:visible`)),
+  );
 }

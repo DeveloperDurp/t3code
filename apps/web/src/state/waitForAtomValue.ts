@@ -5,7 +5,9 @@ export async function waitForAtomValue<A>(input: {
   readonly atom: Atom.Atom<A>;
   readonly predicate: (value: A) => boolean;
   readonly timeoutMs: number;
+  readonly signal?: AbortSignal | undefined;
 }): Promise<boolean> {
+  if (input.signal?.aborted) return false;
   const read = () => input.registry.get(input.atom);
   if (input.predicate(read())) {
     return true;
@@ -17,11 +19,14 @@ export async function waitForAtomValue<A>(input: {
     let unsubscribe: (() => void) | null = null;
     let unsubscribeWhenReady = false;
 
+    const onAbort = () => finish(false);
+
     const finish = (result: boolean) => {
       if (settled) {
         return;
       }
       settled = true;
+      input.signal?.removeEventListener("abort", onAbort);
       if (timeoutId !== null) {
         globalThis.clearTimeout(timeoutId);
       }
@@ -32,6 +37,8 @@ export async function waitForAtomValue<A>(input: {
       }
       resolve(result);
     };
+
+    input.signal?.addEventListener("abort", onAbort, { once: true });
 
     unsubscribe = input.registry.subscribe(input.atom, (value) => {
       if (input.predicate(value)) {

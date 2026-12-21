@@ -33,12 +33,18 @@ export class DesktopAppActivationBroker {
   readonly #pending = new Map<string, PendingActivation>();
   readonly #requestTimeoutMs: number;
   readonly #activate: () => void;
+  readonly #onCancel: ((requestId: string) => void) | undefined;
   #renderer: RendererSender | null = null;
   #closed = false;
 
-  constructor(input: { readonly requestTimeoutMs: number; readonly activate: () => void }) {
+  constructor(input: {
+    readonly requestTimeoutMs: number;
+    readonly activate: () => void;
+    readonly onCancel?: (requestId: string) => void;
+  }) {
     this.#requestTimeoutMs = input.requestTimeoutMs;
     this.#activate = input.activate;
+    this.#onCancel = input.onCancel;
   }
 
   request(request: DesktopAppActivationRequest): Promise<DesktopAppActivationResponse> {
@@ -59,8 +65,9 @@ export class DesktopAppActivationBroker {
           failure(
             request.requestId,
             "request-timeout",
-            "The desktop app did not finish opening the project in time.",
+            `The desktop app did not finish ${request.type === "list-projects" ? "listing projects" : "opening the project"} in time.`,
           ),
+          true,
         );
       }, this.#requestTimeoutMs);
       this.#pending.set(request.requestId, {
@@ -71,7 +78,7 @@ export class DesktopAppActivationBroker {
       });
     });
 
-    this.#activate();
+    if (request.type !== "list-projects") this.#activate();
     this.#flush();
     return response;
   }
@@ -89,7 +96,7 @@ export class DesktopAppActivationBroker {
           failure(
             pending.request.requestId,
             "renderer-unavailable",
-            "The T3 Code window closed before it opened the project.",
+            `The T3 Code window closed before it ${pending.request.type === "list-projects" ? "listed projects" : "opened the project"}.`,
           ),
         );
       }
@@ -103,6 +110,7 @@ export class DesktopAppActivationBroker {
   cancel(requestId: string): void {
     this.#settle(
       failure(requestId, "renderer-unavailable", "The command closed before T3 Code was ready."),
+      true,
     );
   }
 
@@ -134,11 +142,16 @@ export class DesktopAppActivationBroker {
     }
   }
 
-  #settle(response: DesktopAppActivationResponse): void {
+  #settle(response: DesktopAppActivationResponse, cancel = false): void {
     const pending = this.#pending.get(response.requestId);
     if (!pending) return;
     clearTimeout(pending.timeout);
     this.#pending.delete(response.requestId);
+    if (cancel && pending.dispatched) {
+      try {
+        this.#onCancel?.(response.requestId);
+      } catch {}
+    }
     pending.resolve(response);
     this.#flush();
   }

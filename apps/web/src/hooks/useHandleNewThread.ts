@@ -5,6 +5,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type EnvironmentId,
   type ScopedProjectRef,
   type T3ProjectFile,
   type ThreadGroup,
@@ -120,6 +121,8 @@ export function createNewThreadHandler(router: AnyRouter) {
        * never the project's ordinary draft, and an ordinary call never opens or changes it.
        */
       group?: ThreadGroup;
+      environmentSelection?: "auto" | "manual";
+      loadBalancedEnvironmentId?: EnvironmentId | null;
     },
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     const projects = readProjects();
@@ -300,18 +303,45 @@ export function createNewThreadHandler(router: AnyRouter) {
         ? getDraftThread(currentRouteTarget.threadRef)
         : getDraftSession(currentRouteTarget.draftId)
       : null;
+    const { environmentSelection: envSel, loadBalancedEnvironmentId: lbId } = options ?? {};
+    const routingOpts = {
+      ...(envSel !== undefined && { environmentSelection: envSel }),
+      ...(lbId !== undefined && { loadBalancedEnvironmentId: lbId }),
+    };
+    const envPatch = (d: Pick<DraftThreadState, "envMode" | "worktreePath" | "branch">) => ({
+      ...(envSel === "auto" && {
+        ...(!hasWorktreePathOption && { worktreePath: null }),
+        ...(!hasBranchOption && {
+          branch: d.envMode === "worktree" && d.worktreePath === null ? d.branch : null,
+        }),
+      }),
+      ...routingOpts,
+    });
+    const reuseRef = (d: Pick<DraftThreadState, "environmentId" | "projectId">, open: boolean) => {
+      if (!open || envSel !== "auto") return projectRef;
+      const p = projects.find((c) => c.environmentId === d.environmentId && c.id === d.projectId);
+      return p?.archivedAt == null &&
+        p &&
+        deriveLogicalProjectKeyFromSettings(p, projectGroupingSettings) === logicalProjectKey
+        ? scopeProjectRef(d.environmentId, d.projectId)
+        : projectRef;
+    };
     if (emptyStoredDraftThread) {
       return (async () => {
         const isDraftAlreadyOpen =
           currentRouteTarget?.kind === "draft" &&
           currentRouteTarget.draftId === emptyStoredDraftThread.draftId;
+        const targetRef = reuseRef(emptyStoredDraftThread, isDraftAlreadyOpen);
+        const changing =
+          emptyStoredDraftThread.environmentId !== targetRef.environmentId ||
+          emptyStoredDraftThread.projectId !== targetRef.projectId;
         const hasExplicitWorkspaceOption =
           hasBranchOption || hasWorktreePathOption || hasEnvModeOption || hasStartFromOriginOption;
         let workspaceContext: NewThreadWorkspaceOptions | null = null;
         let applyProjectFile: ((draftId: DraftId) => void) | null = null;
         if (hasExplicitWorkspaceOption) {
           workspaceContext = pickExplicitWorkspaceOptions(options);
-        } else if (!isDraftAlreadyOpen) {
+        } else if (!isDraftAlreadyOpen || changing) {
           const defaultEnvMode = resolveDefaultEnvMode();
           applyProjectFile = defaultEnvMode.applyProjectFile;
           workspaceContext = {
@@ -322,9 +352,11 @@ export function createNewThreadHandler(router: AnyRouter) {
             workspaceExplicit: false,
           };
         }
+        const patch = envPatch(emptyStoredDraftThread);
         if (workspaceContext) {
           setDraftThreadContext(emptyStoredDraftThread.draftId, {
             ...workspaceContext,
+            ...patch,
             ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
           });
@@ -346,11 +378,12 @@ export function createNewThreadHandler(router: AnyRouter) {
         // Remapping physical projects clears workspace context; preserve the branch and worktree.
         setLogicalProjectDraftThreadId(
           logicalProjectKey,
-          projectRef,
+          targetRef,
           emptyStoredDraftThread.draftId,
           {
             threadId: emptyStoredDraftThread.threadId,
             ...workspaceContext,
+            ...patch,
             ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
             // Also takes the group's current name.
@@ -388,22 +421,36 @@ export function createNewThreadHandler(router: AnyRouter) {
       latestActiveDraftThread.promotedTo == null &&
       !hasContent(currentRouteTarget.draftId)
     ) {
-      if (
-        hasBranchOption ||
-        hasWorktreePathOption ||
-        hasEnvModeOption ||
-        hasStartFromOriginOption
-      ) {
-        setDraftThreadContext(currentRouteTarget.draftId, pickExplicitWorkspaceOptions(options));
-      }
-      setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, currentRouteTarget.draftId, {
+      const targetRef = reuseRef(latestActiveDraftThread, true);
+      const changing =
+        latestActiveDraftThread.environmentId !== targetRef.environmentId ||
+        latestActiveDraftThread.projectId !== targetRef.projectId;
+      const hasWs =
+        hasBranchOption || hasWorktreePathOption || hasEnvModeOption || hasStartFromOriginOption;
+      const def = !hasWs && changing ? resolveDefaultEnvMode() : null;
+      const patch = {
+        ...(def
+          ? {
+              branch: null,
+              worktreePath: null,
+              envMode: def.envMode,
+              startFromOrigin: startFromOriginFor(def.envMode),
+              workspaceExplicit: false,
+            }
+          : pickExplicitWorkspaceOptions(options)),
+        ...envPatch(latestActiveDraftThread),
+      };
+      if (hasWs || changing || Object.keys(patch).length > 0)
+        setDraftThreadContext(currentRouteTarget.draftId, patch);
+      setLogicalProjectDraftThreadId(logicalProjectKey, targetRef, currentRouteTarget.draftId, {
         threadId: latestActiveDraftThread.threadId,
         createdAt: latestActiveDraftThread.createdAt,
         runtimeMode: latestActiveDraftThread.runtimeMode,
         interactionMode: latestActiveDraftThread.interactionMode,
-        ...pickExplicitWorkspaceOptions(options),
+        ...patch,
       });
       seedPrompt(currentRouteTarget.draftId);
+      def?.applyProjectFile(currentRouteTarget.draftId);
       return Promise.resolve({
         draftId: currentRouteTarget.draftId,
         threadId: latestActiveDraftThread.threadId,
@@ -423,6 +470,7 @@ export function createNewThreadHandler(router: AnyRouter) {
         worktreePath: options?.worktreePath ?? null,
         envMode: initialEnvMode,
         startFromOrigin: options?.startFromOrigin ?? startFromOriginFor(initialEnvMode),
+        ...routingOpts,
         ...(options?.envMode !== undefined || options?.startFromOrigin !== undefined
           ? { workspaceExplicit: true }
           : {}),
