@@ -340,6 +340,48 @@ describe("useNewThreadHandler", () => {
       "Read the playbook. ",
     );
   });
+
+  it("forwards explicit environmentSelection and loadBalancedEnvironmentId options", async () => {
+    testState.reset(null);
+
+    await useNewThreadHandler()(
+      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      { environmentSelection: "auto", loadBalancedEnvironmentId: null },
+    );
+
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+      "remote-project",
+      expect.anything(),
+      "draft-delayed",
+      expect.objectContaining({
+        environmentSelection: "auto",
+        loadBalancedEnvironmentId: null,
+      }),
+    );
+
+    testState.reset({
+      draftId: "draft-existing",
+      environmentId: "environment-ssh",
+      promotedTo: null,
+      threadId: "thread-existing",
+    });
+
+    await useNewThreadHandler()(
+      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      { environmentSelection: "auto", loadBalancedEnvironmentId: null },
+    );
+
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+      "remote-project",
+      expect.anything(),
+      "draft-existing",
+      expect.objectContaining({
+        environmentSelection: "auto",
+        loadBalancedEnvironmentId: null,
+        worktreePath: null,
+      }),
+    );
+  });
 });
 
 describe("useNewThreadHandler with a thread group", () => {

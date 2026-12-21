@@ -59,7 +59,9 @@ export class DesktopAppActivationBroker {
           failure(
             request.requestId,
             "request-timeout",
-            "The desktop app did not finish opening the project in time.",
+            request.type === "list-projects"
+              ? "The desktop app did not finish listing projects in time."
+              : "The desktop app did not finish opening the project in time.",
           ),
         );
       }, this.#requestTimeoutMs);
@@ -71,7 +73,9 @@ export class DesktopAppActivationBroker {
       });
     });
 
-    this.#activate();
+    if (request.type !== "list-projects") {
+      this.#activate();
+    }
     this.#flush();
     return response;
   }
@@ -89,7 +93,9 @@ export class DesktopAppActivationBroker {
           failure(
             pending.request.requestId,
             "renderer-unavailable",
-            "The T3 Code window closed before it opened the project.",
+            pending.request.type === "list-projects"
+              ? "The T3 Code window closed before it listed projects."
+              : "The T3 Code window closed before it opened the project.",
           ),
         );
       }

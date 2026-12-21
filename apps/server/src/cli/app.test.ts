@@ -220,12 +220,141 @@ describe("t3 app", () => {
         yield* runCli(["app"], { T3CODE_HOME: baseDir });
         yield* runCli(["app", explicitPath, "--base-dir", baseDir]);
 
-        expect(desktop.received.map((request) => request.workspaceRoot)).toEqual([
+        const workspaceRequests = desktop.received.filter(
+          (request) => request.type === "open-workspace",
+        );
+        expect(workspaceRequests.map((request) => request.workspaceRoot)).toEqual([
           workingDirectory,
           explicitPath,
         ]);
-        expect(desktop.received.every((request) => request.platform === platform)).toBe(true);
+        expect(workspaceRequests.every((request) => request.platform === platform)).toBe(true);
       }).pipe(Effect.scoped),
     ),
+  );
+
+  it.effect("lists projects and opens by project key with auto-balance or environment", () =>
+    withTempDirectory("t3-app-projects-test-", (root) =>
+      Effect.gen(function* () {
+        const baseDir = NodePath.join(root, "t3-home");
+        const desktop = yield* fakeDesktop({
+          baseDir,
+          reply: (request) => {
+            if (request.type === "list-projects") {
+              return {
+                version: 1,
+                requestId: request.requestId,
+                ok: true,
+                type: "list-projects",
+                loadBalancingEnabled: true,
+                projects: [
+                  {
+                    projectKey: "repo:gitlab.com/durfy/apps/durpdeploy",
+                    displayName: "durpdeploy",
+                    workspaceRoot: "/remote/durpdeploy",
+                    environmentPresence: "mixed",
+                    pinned: true,
+                    archived: false,
+                    isScratch: false,
+                    autoBalanceAvailable: true,
+                    members: [
+                      {
+                        environmentId: "env-local",
+                        environmentLabel: "Desktop",
+                        projectId: "proj-local",
+                        workspaceRoot: "/local/durpdeploy",
+                        isPrimary: true,
+                        isLocal: true,
+                        connected: true,
+                        archived: false,
+                      },
+                      {
+                        environmentId: "env-remote",
+                        environmentLabel: "Server 1",
+                        projectId: "proj-remote",
+                        workspaceRoot: "/remote/durpdeploy",
+                        isPrimary: false,
+                        isLocal: false,
+                        connected: true,
+                        archived: false,
+                      },
+                    ],
+                  },
+                ],
+              };
+            }
+            return {
+              version: 1,
+              requestId: request.requestId,
+              ok: true,
+              projectId: "proj-remote",
+              threadId: "thread-1",
+              environmentId:
+                request.type === "open-project"
+                  ? (request.environmentId ?? "env-remote")
+                  : undefined,
+              projectKey: request.type === "open-project" ? request.projectKey : undefined,
+              environmentSelection:
+                request.type === "open-project" ? request.environmentSelection : undefined,
+            };
+          },
+        });
+
+        yield* runCli(["app", "--list-projects", "--json", "--base-dir", baseDir]);
+        yield* runCli(["app", "--list-projects", "--include-archived", "--base-dir", baseDir]);
+        yield* runCli([
+          "app",
+          "--project-key",
+          "repo:gitlab.com/durfy/apps/durpdeploy",
+          "--auto-balance",
+          "--base-dir",
+          baseDir,
+        ]);
+        yield* runCli([
+          "app",
+          "--project-key",
+          "repo:gitlab.com/durfy/apps/durpdeploy",
+          "--environment",
+          "env-remote",
+          "--base-dir",
+          baseDir,
+        ]);
+
+        expect(desktop.received).toMatchObject([
+          { type: "list-projects" },
+          { type: "list-projects", includeArchived: true },
+          {
+            type: "open-project",
+            projectKey: "repo:gitlab.com/durfy/apps/durpdeploy",
+            environmentSelection: "auto",
+          },
+          {
+            type: "open-project",
+            projectKey: "repo:gitlab.com/durfy/apps/durpdeploy",
+            environmentSelection: "manual",
+            environmentId: "env-remote",
+          },
+        ]);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("rejects invalid flag combinations before contacting the desktop app", () =>
+    Effect.gen(function* () {
+      for (const args of [
+        ["app", "--list-projects", "--project-key", "repo:a"],
+        ["app", "--list-projects", "/tmp/project"],
+        ["app", "--include-archived"],
+        ["app", "--project-key", "repo:a", "/tmp/project"],
+        ["app", "--project-key", "repo:a", "--auto-balance", "--environment", "env-1"],
+        ["app", "--auto-balance"],
+        ["app", "--environment", "env-1"],
+      ]) {
+        const result = yield* runCli(args).pipe(Effect.result);
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "DesktopAppUsageError" },
+        });
+      }
+    }),
   );
 });
