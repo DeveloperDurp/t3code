@@ -7,9 +7,10 @@ import * as NodeOS from "node:os";
 import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationErrorCode,
-  DesktopAppActivationResponse,
+  DesktopAppActivationFailure,
+  DesktopAppActivationListProjectsSuccess,
+  DesktopAppActivationOpenSuccess,
   EnvironmentId,
-  type DesktopAppActivationListProjectsSuccess,
   type DesktopAppActivationPlatform,
   type DesktopAppActivationRequest,
 } from "@t3tools/contracts";
@@ -23,6 +24,7 @@ import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -34,8 +36,31 @@ import { baseDirFlag } from "./config.ts";
 const CLI_RESPONSE_TIMEOUT_MS = 17_000;
 const SOCKET_RETRY_MS = 200;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const isDesktopAppActivationResponse = Schema.is(DesktopAppActivationResponse);
+const DesktopAppListProjectsResponse = Schema.Union([
+  DesktopAppActivationListProjectsSuccess,
+  DesktopAppActivationFailure,
+]);
+const DesktopAppOpenResponse = Schema.Union([
+  DesktopAppActivationOpenSuccess,
+  DesktopAppActivationFailure,
+]);
+const decodeListProjectsResponse = Schema.decodeUnknownExit(DesktopAppListProjectsResponse);
+const decodeOpenResponse = Schema.decodeUnknownExit(DesktopAppOpenResponse);
 const encodePrettyJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown, { space: 2 }));
+
+function decodeResponseForRequest<TRequest extends DesktopAppActivationRequest>(
+  request: TRequest,
+  value: unknown,
+): DesktopAppResponseForRequest<TRequest> | null {
+  if (request.type === "list-projects") {
+    const decoded = decodeListProjectsResponse(value);
+    return Exit.isSuccess(decoded)
+      ? (decoded.value as DesktopAppResponseForRequest<TRequest>)
+      : null;
+  }
+  const decoded = decodeOpenResponse(value);
+  return Exit.isSuccess(decoded) ? (decoded.value as DesktopAppResponseForRequest<TRequest>) : null;
+}
 
 export class DesktopAppUsageError extends Schema.TaggedError<DesktopAppUsageError>()(
   "DesktopAppUsageError",
@@ -84,7 +109,6 @@ export class DesktopAppRequestFailedError extends Schema.TaggedError<DesktopAppR
     code: DesktopAppActivationErrorCode,
     requestId: Schema.String,
     target: Schema.String,
-    detail: Schema.String,
     cause: Schema.Defect(),
   },
 ) {
@@ -93,7 +117,7 @@ export class DesktopAppRequestFailedError extends Schema.TaggedError<DesktopAppR
       this.target === "list-projects"
         ? "T3 Code could not list projects"
         : `T3 Code could not open ${this.target}`;
-    return `${action} (${this.code}): ${this.detail}`;
+    return `${action} (${this.code}).`;
   }
 }
 
@@ -122,18 +146,24 @@ function formatListedProjects(response: DesktopAppActivationListProjectsSuccess)
     .join("\n\n");
 }
 
-async function sendDesktopAppActivationRequest(
+type DesktopAppResponseForRequest<TRequest extends DesktopAppActivationRequest> = TRequest extends {
+  readonly type: "list-projects";
+}
+  ? typeof DesktopAppListProjectsResponse.Type
+  : typeof DesktopAppOpenResponse.Type;
+
+async function sendDesktopAppActivationRequest<TRequest extends DesktopAppActivationRequest>(
   input: {
     readonly address: DesktopAppControlAddress;
     readonly fallbackAddress?: DesktopAppControlAddress;
     readonly platform: DesktopAppActivationPlatform;
     readonly userId: number | undefined;
-    readonly request: DesktopAppActivationRequest;
+    readonly request: TRequest;
   },
   retryMs = input.platform === "darwin" ? MACOS_SOCKET_RECLAIM_INTERVAL_MS + SOCKET_RETRY_MS : 0,
-): Promise<DesktopAppActivationResponse> {
+): Promise<DesktopAppResponseForRequest<TRequest>> {
   // An older desktop may need one poll to reclaim the socket. Never replay a sent request.
-  const unavailable = async (error: Error) => {
+  const unavailable = async (error: Error): Promise<DesktopAppResponseForRequest<TRequest>> => {
     if (retryMs > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, SOCKET_RETRY_MS));
       return sendDesktopAppActivationRequest(input, retryMs - SOCKET_RETRY_MS);
@@ -173,7 +203,7 @@ async function sendDesktopAppActivationRequest(
 
     const finish = (
       result:
-        | { readonly type: "success"; readonly response: DesktopAppActivationResponse }
+        | { readonly type: "success"; readonly response: DesktopAppResponseForRequest<TRequest> }
         | { readonly type: "failure"; readonly error: Error },
     ) => {
       if (settled) return;
@@ -214,18 +244,22 @@ async function sendDesktopAppActivationRequest(
         });
         return;
       }
-      if (!isDesktopAppActivationResponse(parsed)) {
+      const response = decodeResponseForRequest(input.request, parsed);
+      if (response === null) {
         finish({ type: "failure", error: new Error("The desktop app response is invalid.") });
         return;
       }
-      if (parsed.requestId !== input.request.requestId) {
+      if (response.requestId !== input.request.requestId) {
         finish({
           type: "failure",
           error: new Error("The desktop app response did not match this request."),
         });
         return;
       }
-      finish({ type: "success", response: parsed });
+      finish({
+        type: "success",
+        response,
+      });
     });
     socket.once("error", (error: NodeJS.ErrnoException) => {
       if (!settled && !connected && (error.code === "ENOENT" || error.code === "ECONNREFUSED")) {
@@ -328,20 +362,65 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
   const random = yield* SecureRandom.SecureRandom;
   const requestId = yield* random.uuidV4();
 
-  let request: DesktopAppActivationRequest;
-  let target: string;
-  let resolvedWorkspaceRoot: string | null = null;
+  const address = resolveAddress("userdata");
+  const fallbackAddress = allowDevFallback ? resolveAddress("dev") : undefined;
+  const candidateAddresses =
+    fallbackAddress === undefined ? [address.address] : [address.address, fallbackAddress.address];
+
   if (flags.listProjects) {
-    target = "list-projects";
-    request = {
+    const listRequest = {
       version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
       requestId,
-      type: "list-projects",
+      type: "list-projects" as const,
       ...(flags.includeArchived ? { includeArchived: true } : {}),
     };
-  } else if (trimmedProjectKey !== null) {
+    const response = yield* Effect.tryPromise({
+      try: () =>
+        sendDesktopAppActivationRequest({
+          address,
+          platform: hostPlatform,
+          userId,
+          ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
+          request: listRequest,
+        }),
+      catch: (cause) =>
+        new DesktopAppUnreachableError({
+          candidateAddresses,
+          requestId,
+          target: "list-projects",
+          cause,
+        }),
+    });
+    if (!response.ok) {
+      return yield* new DesktopAppRequestFailedError({
+        code: response.code,
+        requestId: response.requestId,
+        target: "list-projects",
+        cause: response,
+      });
+    }
+    if (flags.json) {
+      yield* Console.log(
+        yield* encodePrettyJson({
+          loadBalancingEnabled: response.loadBalancingEnabled,
+          projects: response.projects,
+        }),
+      );
+      return;
+    }
+    yield* Console.log(formatListedProjects(response));
+    return;
+  }
+
+  let openRequest: Extract<
+    DesktopAppActivationRequest,
+    { readonly type: "open-workspace" | "open-project" }
+  >;
+  let target: string;
+  let resolvedWorkspaceRoot: string | null = null;
+  if (trimmedProjectKey !== null) {
     target = trimmedProjectKey;
-    request = {
+    openRequest = {
       version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
       requestId,
       type: "open-project",
@@ -360,7 +439,7 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
       Option.getOrUndefined(flags.workspaceRoot) ?? (yield* HostProcess.WorkingDirectory);
     resolvedWorkspaceRoot = path.resolve(yield* expandHomePath(rawWorkspaceRoot));
     target = resolvedWorkspaceRoot;
-    request = {
+    openRequest = {
       version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
       requestId,
       type: "open-workspace",
@@ -369,9 +448,6 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
     };
   }
 
-  const address = resolveAddress("userdata");
-  const fallbackAddress = allowDevFallback ? resolveAddress("dev") : undefined;
-
   const response = yield* Effect.tryPromise({
     try: () =>
       sendDesktopAppActivationRequest({
@@ -379,15 +455,12 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
         platform: hostPlatform,
         userId,
         ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
-        request,
+        request: openRequest,
       }),
     catch: (cause) =>
       new DesktopAppUnreachableError({
-        candidateAddresses:
-          fallbackAddress === undefined
-            ? [address.address]
-            : [address.address, fallbackAddress.address],
-        requestId: request.requestId,
+        candidateAddresses,
+        requestId,
         target,
         cause,
       }),
@@ -397,23 +470,8 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
       code: response.code,
       requestId: response.requestId,
       target,
-      detail: response.message,
       cause: response,
     });
-  }
-
-  if ("type" in response) {
-    if (flags.json) {
-      yield* Console.log(
-        yield* encodePrettyJson({
-          loadBalancingEnabled: response.loadBalancingEnabled,
-          projects: response.projects,
-        }),
-      );
-      return;
-    }
-    yield* Console.log(formatListedProjects(response));
-    return;
   }
 
   if (flags.json) {

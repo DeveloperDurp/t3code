@@ -299,11 +299,22 @@ export function createNewThreadHandler(router: AnyRouter) {
     const hasExplicitEnvironmentOption =
       options?.environmentSelection !== undefined ||
       options?.loadBalancedEnvironmentId !== undefined;
-    // Clearing a prior worktree path lets native auto-balance engage on an empty draft.
-    const autoClearsWorktree =
-      options?.environmentSelection === "auto" && !hasWorktreePathOption
-        ? { worktreePath: null as string | null }
-        : {};
+    // Mirrors useDraftEnvironmentRouting.onAutoEnvironment: keep a pending new-worktree base,
+    // but clear an existing checkout's worktreePath and branch so auto-balance can engage.
+    const autoResetWorkspaceFor = (
+      draft: Pick<DraftThreadState, "envMode" | "worktreePath" | "branch">,
+    ): NewThreadWorkspaceOptions => {
+      if (options?.environmentSelection !== "auto") return {};
+      return {
+        ...(!hasWorktreePathOption ? { worktreePath: null } : {}),
+        ...(!hasBranchOption
+          ? {
+              branch:
+                draft.envMode === "worktree" && draft.worktreePath === null ? draft.branch : null,
+            }
+          : {}),
+      };
+    };
     const group = options?.group;
     const storedDraftThread = getDraftSessionByLogicalProjectKey(logicalProjectKey, group?.id);
     const storedDraftThreadRef = storedDraftThread
@@ -350,10 +361,11 @@ export function createNewThreadHandler(router: AnyRouter) {
             workspaceExplicit: false,
           };
         }
+        const autoResetWorkspace = autoResetWorkspaceFor(emptyStoredDraftThread);
         if (workspaceContext) {
           setDraftThreadContext(emptyStoredDraftThread.draftId, {
             ...workspaceContext,
-            ...autoClearsWorktree,
+            ...autoResetWorkspace,
             ...explicitEnvironmentOptions,
             ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
@@ -381,7 +393,7 @@ export function createNewThreadHandler(router: AnyRouter) {
           {
             threadId: emptyStoredDraftThread.threadId,
             ...workspaceContext,
-            ...autoClearsWorktree,
+            ...autoResetWorkspace,
             ...explicitEnvironmentOptions,
             ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
@@ -420,6 +432,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       latestActiveDraftThread.promotedTo == null &&
       !hasContent(currentRouteTarget.draftId)
     ) {
+      const autoResetWorkspace = autoResetWorkspaceFor(latestActiveDraftThread);
       if (
         hasBranchOption ||
         hasWorktreePathOption ||
@@ -429,7 +442,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       ) {
         setDraftThreadContext(currentRouteTarget.draftId, {
           ...pickExplicitWorkspaceOptions(options),
-          ...autoClearsWorktree,
+          ...autoResetWorkspace,
           ...explicitEnvironmentOptions,
         });
       }
@@ -439,7 +452,7 @@ export function createNewThreadHandler(router: AnyRouter) {
         runtimeMode: latestActiveDraftThread.runtimeMode,
         interactionMode: latestActiveDraftThread.interactionMode,
         ...pickExplicitWorkspaceOptions(options),
-        ...autoClearsWorktree,
+        ...autoResetWorkspace,
         ...explicitEnvironmentOptions,
       });
       seedPrompt(currentRouteTarget.draftId);

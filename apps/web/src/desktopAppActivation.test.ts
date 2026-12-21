@@ -1,6 +1,7 @@
 import {
   EnvironmentId,
   ProjectId,
+  SourceControlProviderKind,
   ThreadId,
   type DesktopAppActivationProjectGroup,
 } from "@t3tools/contracts";
@@ -8,6 +9,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   handleDesktopAppActivationRequest,
+  orderGroupMembersByDefaultCheckout,
   type DesktopAppActivationDependencies,
 } from "./desktopAppActivation";
 
@@ -201,7 +203,28 @@ describe("desktop app activation", () => {
     });
   });
 
-  it("opens a project on an explicit remote environment in manual mode", async () => {
+  it("does not mutate when cancelled while waiting for the local target", async () => {
+    const controller = new AbortController();
+    const createProject = vi.fn(async () => createdProjectId);
+    const openThread = vi.fn(async () => ({ threadId }));
+    const deps = dependencies({
+      getTarget: () => null,
+      createProject,
+      openThread,
+      waitForLocalTarget: async (signal) => {
+        controller.abort();
+        expect(signal?.aborted).toBe(true);
+      },
+    });
+
+    const response = await handleDesktopAppActivationRequest(request, deps, controller.signal);
+
+    expect(response).toMatchObject({ ok: false, code: "renderer-unavailable" });
+    expect(createProject).not.toHaveBeenCalled();
+    expect(openThread).not.toHaveBeenCalled();
+  });
+
+  it("opens a project on an explicit connected remote environment in manual mode", async () => {
     const openThread = vi.fn(async () => ({ threadId }));
     const deps = dependencies({ getTarget: () => null, openThread });
 
@@ -212,21 +235,41 @@ describe("desktop app activation", () => {
         type: "open-project",
         projectKey: sharedProjectGroup.projectKey,
         environmentSelection: "manual",
-        environmentId: remoteEnvA,
+        environmentId: remoteEnvB,
       },
       deps,
     );
 
     expect(openThread).toHaveBeenCalledWith(
-      { environmentId: remoteEnvA, projectId: remoteProjectA },
+      { environmentId: remoteEnvB, projectId: remoteProjectB },
       { environmentSelection: "manual", loadBalancedEnvironmentId: null },
     );
     expect(response).toMatchObject({
       ok: true,
-      projectId: remoteProjectA,
-      environmentId: remoteEnvA,
+      projectId: remoteProjectB,
+      environmentId: remoteEnvB,
       environmentSelection: "manual",
     });
+  });
+
+  it("rejects opening on an explicit disconnected remote environment", async () => {
+    const openThread = vi.fn(async () => ({ threadId }));
+    const deps = dependencies({ getTarget: () => null, openThread });
+
+    const response = await handleDesktopAppActivationRequest(
+      {
+        version: 1,
+        requestId: "req-offline",
+        type: "open-project",
+        projectKey: sharedProjectGroup.projectKey,
+        environmentSelection: "manual",
+        environmentId: remoteEnvA,
+      },
+      deps,
+    );
+
+    expect(openThread).not.toHaveBeenCalled();
+    expect(response).toMatchObject({ ok: false, code: "environment-unavailable" });
   });
 
   it("rejects auto-balance when disabled or unavailable on the project", async () => {
@@ -281,5 +324,52 @@ describe("desktop app activation", () => {
       dependencies(),
     );
     expect(missingEnv).toMatchObject({ ok: false, code: "environment-unavailable" });
+  });
+
+  it("orders each environment's repository root ahead of nested checkouts", () => {
+    const repoIdentity = {
+      canonicalKey: "gitlab.com/durfy/apps/durpdeploy",
+      locator: {
+        source: "git-remote" as const,
+        remoteName: "origin",
+        remoteUrl: "https://gitlab.com/durfy/apps/durpdeploy.git",
+      },
+      provider: SourceControlProviderKind.make("gitlab"),
+      owner: "durfy/apps",
+      name: "durpdeploy",
+      displayName: "durpdeploy",
+    };
+    const nestedId = ProjectId.make("project-nested");
+    const rootId = ProjectId.make("project-root");
+    const otherEnvRootId = ProjectId.make("project-other-root");
+
+    const ordered = orderGroupMembersByDefaultCheckout(
+      [
+        {
+          id: nestedId,
+          environmentId: remoteEnvA,
+          workspaceRoot: "/srv-a/durpdeploy/packages/api",
+          repositoryIdentity: { ...repoIdentity, rootPath: "/srv-a/durpdeploy" },
+          archivedAt: null,
+        },
+        {
+          id: rootId,
+          environmentId: remoteEnvA,
+          workspaceRoot: "/srv-a/durpdeploy",
+          repositoryIdentity: { ...repoIdentity, rootPath: "/srv-a/durpdeploy" },
+          archivedAt: null,
+        },
+        {
+          id: otherEnvRootId,
+          environmentId: remoteEnvB,
+          workspaceRoot: "/srv-b/durpdeploy",
+          repositoryIdentity: { ...repoIdentity, rootPath: "/srv-b/durpdeploy" },
+          archivedAt: null,
+        },
+      ],
+      remoteEnvB,
+    );
+
+    expect(ordered.map((member) => member.id)).toEqual([otherEnvRootId, rootId, nestedId]);
   });
 });

@@ -98,4 +98,38 @@ describe("DesktopAppActivationBroker", () => {
     await expect(response).resolves.toMatchObject({ ok: true, projectId: "project-1" });
     broker.close();
   });
+
+  it("notifies the renderer when a dispatched request is cancelled and advances the queue", async () => {
+    const activate = vi.fn();
+    const onCancel = vi.fn();
+    const send = vi.fn();
+    const broker = new DesktopAppActivationBroker({
+      requestTimeoutMs: 1_000,
+      activate,
+      onCancel,
+    });
+    broker.registerRenderer(send);
+
+    const first = broker.request(openWorkspaceRequest);
+    const second = broker.request(listProjectsRequest);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(openWorkspaceRequest);
+
+    broker.cancel(openWorkspaceRequest.requestId);
+    expect(onCancel).toHaveBeenCalledWith(openWorkspaceRequest.requestId);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenLastCalledWith(listProjectsRequest);
+
+    await expect(first).resolves.toMatchObject({ ok: false, code: "renderer-unavailable" });
+    broker.complete({
+      version: 1,
+      requestId: listProjectsRequest.requestId,
+      ok: true,
+      type: "list-projects",
+      loadBalancingEnabled: false,
+      projects: [],
+    });
+    await expect(second).resolves.toMatchObject({ ok: true, type: "list-projects" });
+    broker.close();
+  });
 });

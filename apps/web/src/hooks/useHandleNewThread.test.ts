@@ -364,7 +364,10 @@ describe("useNewThreadHandler", () => {
       environmentId: "environment-ssh",
       promotedTo: null,
       threadId: "thread-existing",
-    });
+      envMode: "worktree",
+      worktreePath: "/remote/worktrees/feature-a",
+      branch: "feature-a",
+    } as never);
 
     await useNewThreadHandler()(
       { environmentId: "environment-ssh", projectId: "project-remote" } as never,
@@ -379,6 +382,34 @@ describe("useNewThreadHandler", () => {
         environmentSelection: "auto",
         loadBalancedEnvironmentId: null,
         worktreePath: null,
+        branch: null,
+      }),
+    );
+
+    testState.reset({
+      draftId: "draft-pending-worktree",
+      environmentId: "environment-ssh",
+      promotedTo: null,
+      threadId: "thread-pending-worktree",
+      envMode: "worktree",
+      worktreePath: null,
+      branch: "main",
+    } as never);
+
+    await useNewThreadHandler()(
+      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      { environmentSelection: "auto", loadBalancedEnvironmentId: null },
+    );
+
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+      "remote-project",
+      expect.anything(),
+      "draft-pending-worktree",
+      expect.objectContaining({
+        environmentSelection: "auto",
+        loadBalancedEnvironmentId: null,
+        worktreePath: null,
+        branch: "main",
       }),
     );
   });

@@ -22,7 +22,7 @@ import { readProjects, waitForProject } from "../state/entities";
 import { readEnvironment, useEnvironmentConnectedWithConfig } from "../state/environments";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { projectEnvironment } from "../state/projects";
-import { useEnvironmentShellHasSnapshot } from "../state/shell";
+import { environmentShell, useEnvironmentShellHasSnapshot } from "../state/shell";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { reportProjectFailure } from "./useProjectGroupUpdate";
@@ -53,7 +53,8 @@ export function useOpenLocalWorkspace() {
       const localEnvironment = readEnvironment(currentLocalEnvironmentId);
       if (
         localEnvironment?.connection.phase !== "connected" ||
-        localEnvironment.serverConfig === null
+        localEnvironment.serverConfig === null ||
+        !appAtomRegistry.get(environmentShell.hasSnapshotAtom(currentLocalEnvironmentId))
       ) {
         return null;
       }

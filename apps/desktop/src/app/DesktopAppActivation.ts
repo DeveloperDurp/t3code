@@ -29,7 +29,10 @@ import * as Scope from "effect/Scope";
 import type * as Electron from "electron";
 
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import { DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL } from "../ipc/channels.ts";
+import {
+  DESKTOP_APP_ACTIVATION_CANCEL_CHANNEL,
+  DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL,
+} from "../ipc/channels.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import { DesktopAppActivationBroker } from "./DesktopAppActivationBroker.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -341,6 +344,11 @@ export const make = Effect.gen(function* () {
           Effect.catchCause((cause) => logWarning("failed to focus the desktop window", { cause })),
         ),
       );
+    },
+    onCancel: (requestId) => {
+      if (registeredWebContents !== null && !registeredWebContents.isDestroyed()) {
+        registeredWebContents.send(DESKTOP_APP_ACTIVATION_CANCEL_CHANNEL, requestId);
+      }
     },
   });
 

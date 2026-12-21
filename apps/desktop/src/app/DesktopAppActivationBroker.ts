@@ -33,12 +33,18 @@ export class DesktopAppActivationBroker {
   readonly #pending = new Map<string, PendingActivation>();
   readonly #requestTimeoutMs: number;
   readonly #activate: () => void;
+  readonly #onCancel: ((requestId: string) => void) | undefined;
   #renderer: RendererSender | null = null;
   #closed = false;
 
-  constructor(input: { readonly requestTimeoutMs: number; readonly activate: () => void }) {
+  constructor(input: {
+    readonly requestTimeoutMs: number;
+    readonly activate: () => void;
+    readonly onCancel?: (requestId: string) => void;
+  }) {
     this.#requestTimeoutMs = input.requestTimeoutMs;
     this.#activate = input.activate;
+    this.#onCancel = input.onCancel;
   }
 
   request(request: DesktopAppActivationRequest): Promise<DesktopAppActivationResponse> {
@@ -63,6 +69,7 @@ export class DesktopAppActivationBroker {
               ? "The desktop app did not finish listing projects in time."
               : "The desktop app did not finish opening the project in time.",
           ),
+          { notifyRendererCancelled: true },
         );
       }, this.#requestTimeoutMs);
       this.#pending.set(request.requestId, {
@@ -109,6 +116,7 @@ export class DesktopAppActivationBroker {
   cancel(requestId: string): void {
     this.#settle(
       failure(requestId, "renderer-unavailable", "The command closed before T3 Code was ready."),
+      { notifyRendererCancelled: true },
     );
   }
 
@@ -140,11 +148,21 @@ export class DesktopAppActivationBroker {
     }
   }
 
-  #settle(response: DesktopAppActivationResponse): void {
+  #settle(
+    response: DesktopAppActivationResponse,
+    options?: { readonly notifyRendererCancelled?: boolean },
+  ): void {
     const pending = this.#pending.get(response.requestId);
     if (!pending) return;
     clearTimeout(pending.timeout);
     this.#pending.delete(response.requestId);
+    if (options?.notifyRendererCancelled && pending.dispatched) {
+      try {
+        this.#onCancel?.(response.requestId);
+      } catch {
+        // Ignore renderer notification failures while settling and advancing the queue.
+      }
+    }
     pending.resolve(response);
     this.#flush();
   }

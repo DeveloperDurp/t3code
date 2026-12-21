@@ -357,4 +357,52 @@ describe("t3 app", () => {
       }
     }),
   );
+
+  it.effect("rejects a success response whose shape does not match the requested operation", () =>
+    withTempDirectory("t3-app-mismatch-test-", (root) =>
+      Effect.gen(function* () {
+        const baseDir = NodePath.join(root, "t3-home");
+        yield* fakeDesktop({
+          baseDir,
+          reply: (request) =>
+            request.type === "list-projects"
+              ? {
+                  version: 1,
+                  requestId: request.requestId,
+                  ok: true,
+                  projectId: "proj-1",
+                  threadId: "thread-1",
+                }
+              : {
+                  version: 1,
+                  requestId: request.requestId,
+                  ok: true,
+                  type: "list-projects",
+                  loadBalancingEnabled: true,
+                  projects: [],
+                },
+        });
+
+        const listResult = yield* runCli(["app", "--list-projects", "--base-dir", baseDir]).pipe(
+          Effect.result,
+        );
+        const openResult = yield* runCli([
+          "app",
+          "--project-key",
+          "repo:a",
+          "--base-dir",
+          baseDir,
+        ]).pipe(Effect.result);
+
+        expect(listResult).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "DesktopAppUnreachableError" },
+        });
+        expect(openResult).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "DesktopAppUnreachableError" },
+        });
+      }).pipe(Effect.scoped),
+    ),
+  );
 });

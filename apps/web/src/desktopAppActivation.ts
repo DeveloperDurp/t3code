@@ -1,4 +1,9 @@
 import {
+  isPickableProjectMember,
+  selectGroupDefaultProject,
+} from "@t3tools/client-runtime/state/project-grouping";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
+import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   type DesktopAppActivationEnvironmentSelection,
   type DesktopAppActivationFailure,
@@ -58,7 +63,7 @@ export interface DesktopAppActivationDependencies extends DesktopAppOpenWorkspac
   readonly listProjects?: (options: {
     readonly includeArchived: boolean;
   }) => DesktopAppActivationProjectCatalog;
-  readonly waitForLocalTarget?: () => Promise<void>;
+  readonly waitForLocalTarget?: (signal?: AbortSignal) => Promise<void>;
 }
 
 function failure(
@@ -67,6 +72,14 @@ function failure(
   message: string,
 ): DesktopAppActivationFailure {
   return { version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION, requestId, ok: false, code, message };
+}
+
+function cancelledFailure(requestId: string): DesktopAppActivationFailure {
+  return failure(
+    requestId,
+    "renderer-unavailable",
+    "The desktop app activation request was cancelled.",
+  );
 }
 
 function desktopPlatformToEnvironmentOs(
@@ -79,24 +92,62 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
 }
 
-function pickDefaultMember(
+/** Order each environment's checkouts with its repository root first so CLI opens match sidebar defaults. */
+export function orderGroupMembersByDefaultCheckout<
+  TMember extends Pick<
+    EnvironmentProject,
+    "id" | "environmentId" | "workspaceRoot" | "repositoryIdentity" | "archivedAt"
+  >,
+>(members: ReadonlyArray<TMember>, representativeEnvironmentId: EnvironmentId): TMember[] {
+  const byEnvironment = new Map<EnvironmentId, TMember[]>();
+  for (const member of members) {
+    const list = byEnvironment.get(member.environmentId);
+    if (list) list.push(member);
+    else byEnvironment.set(member.environmentId, [member]);
+  }
+  const orderedEnvironmentIds = [...byEnvironment.keys()].toSorted((left, right) => {
+    if (left === representativeEnvironmentId && right !== representativeEnvironmentId) return -1;
+    if (right === representativeEnvironmentId && left !== representativeEnvironmentId) return 1;
+    return 0;
+  });
+
+  const ordered: TMember[] = [];
+  for (const envId of orderedEnvironmentIds) {
+    const envMembers = byEnvironment.get(envId)!;
+    const active = envMembers.filter(isPickableProjectMember);
+    const archived = envMembers.filter((member) => !isPickableProjectMember(member));
+    const defaultActive = selectGroupDefaultProject(active);
+    if (defaultActive) {
+      ordered.push(defaultActive, ...active.filter((member) => member.id !== defaultActive.id));
+    }
+    const defaultArchived = selectGroupDefaultProject(archived);
+    if (defaultArchived) {
+      ordered.push(
+        defaultArchived,
+        ...archived.filter((member) => member.id !== defaultArchived.id),
+      );
+    }
+  }
+  return ordered;
+}
+
+function pickConnectedMember(
   group: DesktopAppActivationProjectGroup,
 ): DesktopAppActivationProjectMember | null {
   const active = group.members.filter((member) => !member.archived);
   const candidates = active.length > 0 ? active : group.members;
-  return (
-    candidates.find((member) => member.connected && member.isPrimary) ??
-    candidates.find((member) => member.connected) ??
-    candidates.find((member) => member.isPrimary) ??
-    candidates[0] ??
-    null
-  );
+  const connected = candidates.filter((member) => member.connected);
+  return connected.find((member) => member.isPrimary) ?? connected[0] ?? null;
 }
 
 export async function handleOpenLocalWorkspaceRequest(
   request: DesktopAppActivationOpenWorkspaceRequest,
   dependencies: DesktopAppOpenWorkspaceDependencies,
+  signal?: AbortSignal,
 ): Promise<DesktopAppActivationOpenSuccess | DesktopAppActivationFailure> {
+  if (signal?.aborted) {
+    return cancelledFailure(request.requestId);
+  }
   const target = dependencies.getTarget();
   if (target === null) {
     return failure(
@@ -117,6 +168,9 @@ export async function handleOpenLocalWorkspaceRequest(
 
   let projectId = dependencies.findProject(target.environmentId, request.workspaceRoot)?.id ?? null;
   if (projectId === null) {
+    if (signal?.aborted) {
+      return cancelledFailure(request.requestId);
+    }
     try {
       projectId = await dependencies.createProject(target.environmentId, request.workspaceRoot);
       await dependencies.waitForProject({ environmentId: target.environmentId, projectId });
@@ -129,6 +183,9 @@ export async function handleOpenLocalWorkspaceRequest(
     }
   }
 
+  if (signal?.aborted) {
+    return cancelledFailure(request.requestId);
+  }
   try {
     const opened = await dependencies.openThread({
       environmentId: target.environmentId,
@@ -161,7 +218,11 @@ export async function handleOpenLocalWorkspaceRequest(
 async function handleOpenProjectRequest(
   request: DesktopAppActivationOpenProjectRequest,
   dependencies: DesktopAppActivationDependencies,
+  signal?: AbortSignal,
 ): Promise<DesktopAppActivationOpenSuccess | DesktopAppActivationFailure> {
+  if (signal?.aborted) {
+    return cancelledFailure(request.requestId);
+  }
   if (request.environmentSelection === "auto" && request.environmentId !== undefined) {
     return failure(
       request.requestId,
@@ -204,6 +265,13 @@ async function handleOpenProjectRequest(
         `Project "${group.displayName}" is not available on environment "${request.environmentId}".`,
       );
     }
+    if (!targetMember.connected) {
+      return failure(
+        request.requestId,
+        "environment-unavailable",
+        `Environment "${request.environmentId}" is not connected.`,
+      );
+    }
     resolvedSelection = "manual";
     threadOptions = {
       environmentSelection: "manual",
@@ -224,12 +292,12 @@ async function handleOpenProjectRequest(
         `Project "${group.displayName}" cannot use auto balance because it is not available on multiple environments.`,
       );
     }
-    targetMember = pickDefaultMember(group);
+    targetMember = pickConnectedMember(group);
     if (targetMember === null) {
       return failure(
         request.requestId,
         "environment-unavailable",
-        `Project "${group.displayName}" has no available environments.`,
+        `Project "${group.displayName}" has no connected environments.`,
       );
     }
     resolvedSelection = "auto";
@@ -238,12 +306,12 @@ async function handleOpenProjectRequest(
       loadBalancedEnvironmentId: null,
     };
   } else {
-    targetMember = pickDefaultMember(group);
+    targetMember = pickConnectedMember(group);
     if (targetMember === null) {
       return failure(
         request.requestId,
         "environment-unavailable",
-        `Project "${group.displayName}" has no available environments.`,
+        `Project "${group.displayName}" has no connected environments.`,
       );
     }
     if (request.environmentSelection === "manual") {
@@ -255,6 +323,9 @@ async function handleOpenProjectRequest(
     }
   }
 
+  if (signal?.aborted) {
+    return cancelledFailure(request.requestId);
+  }
   try {
     const opened = await dependencies.openThread(
       {
@@ -292,12 +363,16 @@ async function handleOpenProjectRequest(
 export async function handleDesktopAppActivationRequest(
   request: DesktopAppActivationRequest,
   dependencies: DesktopAppActivationDependencies,
+  signal?: AbortSignal,
 ): Promise<DesktopAppActivationResponse> {
+  if (signal?.aborted) {
+    return cancelledFailure(request.requestId);
+  }
   if (request.type === "open-workspace") {
     if (dependencies.getTarget() === null && dependencies.waitForLocalTarget) {
-      await dependencies.waitForLocalTarget();
+      await dependencies.waitForLocalTarget(signal);
     }
-    return handleOpenLocalWorkspaceRequest(request, dependencies);
+    return handleOpenLocalWorkspaceRequest(request, dependencies, signal);
   }
 
   if (request.type === "list-projects") {
@@ -329,5 +404,5 @@ export async function handleDesktopAppActivationRequest(
     }
   }
 
-  return handleOpenProjectRequest(request, dependencies);
+  return handleOpenProjectRequest(request, dependencies, signal);
 }

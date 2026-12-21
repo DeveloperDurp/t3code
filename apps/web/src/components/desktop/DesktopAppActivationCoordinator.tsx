@@ -14,13 +14,15 @@ import { useEffect, useEffectEvent, useRef } from "react";
 import { isDesktopLocalConnectionTarget } from "../../connection/desktopLocal";
 import {
   handleDesktopAppActivationRequest,
+  orderGroupMembersByDefaultCheckout,
   type DesktopAppActivationProjectCatalog,
 } from "../../desktopAppActivation";
 import { useOpenLocalWorkspace } from "../../hooks/useOpenLocalWorkspace";
 import { getClientSettings } from "../../hooks/useSettings";
 import { readSidebarProjectGroups } from "../../hooks/useSidebarProjectGroups";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { readPrimaryEnvironmentId, useEnvironmentCatalogReady } from "../../state/environments";
+import { useAllEnvironmentShellsBootstrapped } from "../../state/entities";
+import { readPrimaryEnvironmentId } from "../../state/environments";
 import { environmentPresentations } from "../../state/presentation";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { environmentShell, expectsPrimaryEnvironment } from "../../state/shell";
@@ -38,13 +40,31 @@ const localWorkspaceActivationReadyAtom = Atom.make((get) => {
   return get(environmentShell.hasSnapshotAtom(localEnvironmentId));
 }).pipe(Atom.withLabel("web-desktop-activation-local-ready"));
 
+async function waitForLocalTargetWithAbort(signal?: AbortSignal): Promise<void> {
+  if (!expectsPrimaryEnvironment() || signal?.aborted) return;
+  if (appAtomRegistry.get(localWorkspaceActivationReadyAtom)) return;
+  await new Promise<void>((resolve) => {
+    const onAbort = () => resolve();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void waitForAtomValue({
+      registry: appAtomRegistry,
+      atom: localWorkspaceActivationReadyAtom,
+      predicate: (isReady) => isReady,
+      timeoutMs: LOCAL_TARGET_WAIT_TIMEOUT_MS,
+    }).finally(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
 export function DesktopAppActivationCoordinator() {
   const m = useMessages();
   const openLocalWorkspace = useOpenLocalWorkspace();
-  const catalogReady = useEnvironmentCatalogReady();
+  const shellsBootstrapped = useAllEnvironmentShellsBootstrapped();
   const queueRef = useRef(Promise.resolve());
   const activation = window.desktopBridge?.appActivation;
-  const ready = activation !== undefined && catalogReady;
+  const ready = activation !== undefined && shellsBootstrapped;
 
   const listProjects = (options: {
     readonly includeArchived: boolean;
@@ -53,7 +73,8 @@ export function DesktopAppActivationCoordinator() {
     const primaryEnvironmentId = readPrimaryEnvironmentId();
     const localEnvironmentId = appAtomRegistry.get(localEnvironmentIdAtom);
     const presentations = appAtomRegistry.get(environmentPresentations.presentationsAtom);
-    const allGroups = readSidebarProjectGroups(m);
+    // Exclude synthetic scratch groups whose internal key contains a NUL byte (`\0no-project`).
+    const allGroups = readSidebarProjectGroups(m).filter((group) => !group.isScratch);
     const orderedGroups = options.includeArchived
       ? [...pickableProjectGroups(allGroups), ...allGroups.filter((group) => group.archived)]
       : pickableProjectGroups(allGroups);
@@ -62,7 +83,10 @@ export function DesktopAppActivationCoordinator() {
       const visibleMembers = options.includeArchived
         ? group.memberProjects
         : group.memberProjects.filter(isPickableProjectMember);
-      const membersToMap = visibleMembers.length > 0 ? visibleMembers : group.memberProjects;
+      const membersToMap = orderGroupMembersByDefaultCheckout(
+        visibleMembers.length > 0 ? visibleMembers : group.memberProjects,
+        group.environmentId,
+      );
       const members: DesktopAppActivationProjectMember[] = membersToMap.map((member) => {
         const presentation = presentations.get(member.environmentId) ?? null;
         const isPrimary = member.environmentId === primaryEnvironmentId;
@@ -100,9 +124,8 @@ export function DesktopAppActivationCoordinator() {
         environmentPresence,
         pinned: group.pinned,
         archived: group.archived,
-        isScratch: group.isScratch === true,
-        autoBalanceAvailable:
-          loadBalancingEnabled && !group.isScratch && distinctActiveEnvironmentCount > 1,
+        isScratch: false,
+        autoBalanceAvailable: loadBalancingEnabled && distinctActiveEnvironmentCount > 1,
         members,
       };
     });
@@ -110,20 +133,17 @@ export function DesktopAppActivationCoordinator() {
     return { loadBalancingEnabled, projects };
   };
 
-  const processRequest = useEffectEvent(async (request: DesktopAppActivationRequest) =>
-    handleDesktopAppActivationRequest(request, {
-      ...openLocalWorkspace.dependencies,
-      listProjects,
-      waitForLocalTarget: async () => {
-        if (!expectsPrimaryEnvironment()) return;
-        await waitForAtomValue({
-          registry: appAtomRegistry,
-          atom: localWorkspaceActivationReadyAtom,
-          predicate: (isReady) => isReady,
-          timeoutMs: LOCAL_TARGET_WAIT_TIMEOUT_MS,
-        });
-      },
-    }),
+  const processRequest = useEffectEvent(
+    async (request: DesktopAppActivationRequest, signal: AbortSignal) =>
+      handleDesktopAppActivationRequest(
+        request,
+        {
+          ...openLocalWorkspace.dependencies,
+          listProjects,
+          waitForLocalTarget: waitForLocalTargetWithAbort,
+        },
+        signal,
+      ),
   );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to desktop activation requests over the bridge and marks the renderer ready
@@ -131,12 +151,25 @@ export function DesktopAppActivationCoordinator() {
     if (!ready || activation === undefined) return;
 
     let subscribed = true;
+    const controllers = new Map<string, AbortController>();
+    const unsubscribeCancel = activation.onCancel?.((requestId) => {
+      controllers.get(requestId)?.abort();
+    });
     const unsubscribe = activation.onRequest((request) => {
-      queueRef.current = queueRef.current.then(async () => {
-        const response = await processRequest(request);
-        await activation.complete(response);
-      });
-      queueRef.current = queueRef.current.catch(() => undefined);
+      const controller = new AbortController();
+      controllers.set(request.requestId, controller);
+      queueRef.current = queueRef.current
+        .then(async () => {
+          if (controller.signal.aborted) return;
+          const response = await processRequest(request, controller.signal);
+          if (!controller.signal.aborted) {
+            await activation.complete(response);
+          }
+        })
+        .finally(() => {
+          controllers.delete(request.requestId);
+        })
+        .catch(() => undefined);
     });
     // Skip readiness if React runs cleanup before this subscription can receive requests.
     queueMicrotask(() => {
@@ -144,7 +177,10 @@ export function DesktopAppActivationCoordinator() {
     });
     return () => {
       subscribed = false;
+      for (const controller of controllers.values()) controller.abort();
+      controllers.clear();
       void activation.setReady(false).catch(() => undefined);
+      unsubscribeCancel?.();
       unsubscribe();
     };
   }, [activation, ready]);
